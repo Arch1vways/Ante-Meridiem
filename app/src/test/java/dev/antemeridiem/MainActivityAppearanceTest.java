@@ -82,10 +82,9 @@ public class MainActivityAppearanceTest {
         MainActivity activity = controller.get();
         try {
             View screen = activity.getWindow().getDecorView();
-            View size = findText(screen, activity.getString(R.string.analog_size));
-            assertNotNull(size);
-            assertFalse(size.isShown());
             findText(screen, activity.getString(R.string.layout_analog)).performClick();
+            View size = findShownText(screen, activity.getString(R.string.analog_size));
+            assertNotNull(size);
             assertTrue(size.isShown());
             ViewGroup slider = (ViewGroup) size.getParent().getParent();
             SeekBar bar = (SeekBar) slider.getChildAt(1);
@@ -102,6 +101,19 @@ public class MainActivityAppearanceTest {
         } finally {
             controller.pause().stop().destroy();
         }
+    }
+
+    private View findShownText(View view, String text) {
+        if (!view.isShown()) return null;
+        if (view instanceof TextView && text.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findShownText(group.getChildAt(i), text);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     @Test public void catalogChangesFromAnotherStoreReachTheOpenActivity() throws Exception {

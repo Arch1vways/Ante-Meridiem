@@ -417,7 +417,136 @@ final class FontStore {
     }
 
     void setAnalogLayout(boolean on) {
-        prefs.edit().putBoolean(KEY_ANALOG, on).apply();
+        SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_ANALOG, on);
+        if (on) {
+            ed.putBoolean(KEY_BIG_CLOCK, false);
+            ed.putBoolean(KEY_COMPACT_CLOCK, false);
+        }
+        ed.apply();
+        notifyChanged();
+    }
+
+    /** HyperOS 3 Big Clock layout on the lock screen and AOD. */
+    boolean bigClockLayout() {
+        return prefs.getBoolean(KEY_BIG_CLOCK, false) && !analogLayout();
+    }
+
+    void setBigClockLayout(boolean on) {
+        SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_BIG_CLOCK, on);
+        if (on) {
+            ed.putBoolean(KEY_ANALOG, false);
+            ed.putBoolean(KEY_COMPACT_CLOCK, false);
+        }
+        ed.apply();
+        notifyChanged();
+    }
+
+    /** Minimalist single-line Compact clock layout ("9:41   Tue 9 Jan"). */
+    boolean compactClockLayout() {
+        return prefs.getBoolean(KEY_COMPACT_CLOCK, false) && !analogLayout() && !bigClockLayout();
+    }
+
+    void setCompactClockLayout(boolean on) {
+        SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_COMPACT_CLOCK, on);
+        if (on) {
+            ed.putBoolean(KEY_ANALOG, false);
+            ed.putBoolean(KEY_BIG_CLOCK, false);
+        }
+        ed.apply();
+        notifyChanged();
+    }
+
+    /** Compact clock size percentage (50..150). */
+    int compactClockScale() {
+        return CompactClock.clampScale(prefs.getInt(KEY_COMPACT_CLOCK_SCALE, CompactClock.DEFAULT_SCALE));
+    }
+
+    void setCompactClockScale(int percent) {
+        int v = CompactClock.clampScale(percent);
+        if (v == compactClockScale()) return;
+        prefs.edit().putInt(KEY_COMPACT_CLOCK_SCALE, v).apply();
+        notifyChanged();
+    }
+
+    /** Selected HyperOS 3 Big Clock style variant (0..3). */
+    int bigClockStyle() {
+        return HyperBigClock.clampStyle(prefs.getInt(KEY_BIG_CLOCK_STYLE, HyperBigClock.DEFAULT_STYLE));
+    }
+
+    void setBigClockStyle(int style) {
+        int v = HyperBigClock.clampStyle(style);
+        if (v == bigClockStyle() && prefs.contains(KEY_BIG_CLOCK_STYLE)) return;
+        prefs.edit().putInt(KEY_BIG_CLOCK_STYLE, v).apply();
+        notifyChanged();
+    }
+
+    /** HyperOS 3 Big Clock size percentage (50..150). */
+    int bigClockScale() {
+        return HyperBigClock.clampScale(prefs.getInt(KEY_BIG_CLOCK_SCALE, HyperBigClock.DEFAULT_SCALE));
+    }
+
+    void setBigClockScale(int percent) {
+        int v = HyperBigClock.clampScale(percent);
+        if (v == bigClockScale()) return;
+        prefs.edit().putInt(KEY_BIG_CLOCK_SCALE, v).apply();
+        notifyChanged();
+    }
+
+    /** Draw Big Clock hours as hollow outline. */
+    boolean bigClockOutlineHour() {
+        return prefs.getBoolean(KEY_BIG_CLOCK_OUTLINE_HOUR, false);
+    }
+
+    void setBigClockOutlineHour(boolean on) {
+        if (on == bigClockOutlineHour() && prefs.contains(KEY_BIG_CLOCK_OUTLINE_HOUR)) return;
+        prefs.edit().putBoolean(KEY_BIG_CLOCK_OUTLINE_HOUR, on).apply();
+        notifyChanged();
+    }
+
+    /** Draw Big Clock minutes as hollow outline (defaults to true for Outline style). */
+    boolean bigClockOutlineMinute() {
+        if (prefs.contains(KEY_BIG_CLOCK_OUTLINE_MINUTE)) {
+            return prefs.getBoolean(KEY_BIG_CLOCK_OUTLINE_MINUTE, false);
+        }
+        return bigClockStyle() == HyperBigClock.STYLE_OUTLINE;
+    }
+
+    void setBigClockOutlineMinute(boolean on) {
+        if (on == bigClockOutlineMinute() && prefs.contains(KEY_BIG_CLOCK_OUTLINE_MINUTE)) return;
+        prefs.edit().putBoolean(KEY_BIG_CLOCK_OUTLINE_MINUTE, on).apply();
+        notifyChanged();
+    }
+
+    /** Dim Big Clock minutes in Tall & Poster styles (defaults to true; false renders solid opaque minutes). */
+    boolean bigClockDimMinute() {
+        return prefs.getBoolean(KEY_BIG_CLOCK_DIM_MINUTE, true);
+    }
+
+    void setBigClockDimMinute(boolean on) {
+        if (on == bigClockDimMinute() && prefs.contains(KEY_BIG_CLOCK_DIM_MINUTE)) return;
+        prefs.edit().putBoolean(KEY_BIG_CLOCK_DIM_MINUTE, on).apply();
+        notifyChanged();
+    }
+
+    /** Draw the hours row/digits in front of the lock screen wallpaper cutout. */
+    boolean clockFrontHour() {
+        return prefs.getBoolean(KEY_FRONT_HOUR, false);
+    }
+
+    void setClockFrontHour(boolean on) {
+        if (on == clockFrontHour() && prefs.contains(KEY_FRONT_HOUR)) return;
+        prefs.edit().putBoolean(KEY_FRONT_HOUR, on).apply();
+        notifyChanged();
+    }
+
+    /** Draw the minutes row/digits in front of the lock screen wallpaper cutout. */
+    boolean clockFrontMinute() {
+        return prefs.getBoolean(KEY_FRONT_MINUTE, false);
+    }
+
+    void setClockFrontMinute(boolean on) {
+        if (on == clockFrontMinute() && prefs.contains(KEY_FRONT_MINUTE)) return;
+        prefs.edit().putBoolean(KEY_FRONT_MINUTE, on).apply();
         notifyChanged();
     }
 
@@ -432,15 +561,26 @@ final class FontStore {
     }
 
     private static final String KEY_SCALE = "clock_scale", KEY_DIGITAL_SCALE = "digital_scale",
-            KEY_DATE_HIDDEN = "date_hidden", KEY_DATE_FONT = "date_font";
+            KEY_DATE_HIDDEN = "date_hidden", KEY_DATE_FONT = "date_font",
+            KEY_LOCK_ICON_HIDDEN = "lock_icon_hidden",
+            KEY_BIG_CLOCK = "clock_hyper_big", KEY_BIG_CLOCK_STYLE = "clock_hyper_big_style",
+            KEY_BIG_CLOCK_SCALE = "clock_hyper_big_scale",
+            KEY_BIG_CLOCK_OUTLINE_HOUR = "clock_hyper_big_outline_hour",
+            KEY_BIG_CLOCK_OUTLINE_MINUTE = "clock_hyper_big_outline_minute",
+            KEY_BIG_CLOCK_DIM_MINUTE = "clock_hyper_big_dim_minute",
+            KEY_COMPACT_CLOCK = "clock_compact",
+            KEY_COMPACT_CLOCK_SCALE = "clock_compact_scale",
+            KEY_FRONT_HOUR = "clock_front_hour",
+            KEY_FRONT_MINUTE = "clock_front_minute";
 
     /** Analog dial size only. Keep the old preference key so existing analog settings survive an update. */
     int analogScale() {
-        return AnalogClock.clampScale(prefs.getInt(KEY_SCALE, AnalogClock.DEFAULT_SCALE));
+        return clampInt(prefs.getInt(KEY_SCALE, AnalogClock.DEFAULT_SCALE),
+                AnalogClock.MIN_SCALE, AnalogClock.MAX_SCALE);
     }
 
     void setAnalogScale(int percent) {
-        int v = AnalogClock.clampScale(percent);
+        int v = clampInt(percent, AnalogClock.MIN_SCALE, AnalogClock.MAX_SCALE);
         if (v == analogScale()) return;
         prefs.edit().putInt(KEY_SCALE, v).apply();
         notifyChanged();
@@ -448,14 +588,19 @@ final class FontStore {
 
     /** Digital clock font scale percentage. */
     int digitalScale() {
-        return ClockLayout.clampScale(prefs.getInt(KEY_DIGITAL_SCALE, ClockLayout.DEFAULT_DIGITAL_SCALE));
+        return clampInt(prefs.getInt(KEY_DIGITAL_SCALE, ClockLayout.DEFAULT_DIGITAL_SCALE),
+                ClockLayout.MIN_DIGITAL_SCALE, ClockLayout.MAX_DIGITAL_SCALE);
     }
 
     void setDigitalScale(int percent) {
-        int v = ClockLayout.clampScale(percent);
+        int v = clampInt(percent, ClockLayout.MIN_DIGITAL_SCALE, ClockLayout.MAX_DIGITAL_SCALE);
         if (v == digitalScale()) return;
         prefs.edit().putInt(KEY_DIGITAL_SCALE, v).apply();
         notifyChanged();
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /** The lock screen date is hidden. */
@@ -475,6 +620,17 @@ final class FontStore {
 
     void setDateFont(boolean on) {
         prefs.edit().putBoolean(KEY_DATE_FONT, on).apply();
+        notifyChanged();
+    }
+
+    /** The lock screen unlock padlock icon is hidden. */
+    boolean lockIconHidden() {
+        return prefs.getBoolean(KEY_LOCK_ICON_HIDDEN, false);
+    }
+
+    void setLockIconHidden(boolean on) {
+        if (on == lockIconHidden() && prefs.contains(KEY_LOCK_ICON_HIDDEN)) return;
+        prefs.edit().putBoolean(KEY_LOCK_ICON_HIDDEN, on).apply();
         notifyChanged();
     }
 

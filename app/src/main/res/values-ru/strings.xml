@@ -31,10 +31,21 @@
     <string name="layout_title">Циферблат</string>
     <string name="layout_digital">Цифровой</string>
     <string name="layout_analog">Аналоговый</string>
+    <string name="layout_compact">Компакт</string>
+    <string name="big_clock_style_stacked">В два ряда</string>
+    <string name="big_clock_style_tall">Вытянутый</string>
+    <string name="big_clock_style_outline">Контурный</string>
+    <string name="big_clock_style_poster">Постер</string>
+    <string name="big_clock_outline_hour">Контур часов</string>
+    <string name="big_clock_outline_minute">Контур минут</string>
+    <string name="big_clock_dim_minute">Прозрачность минут</string>
+    <string name="clock_front_hour">Часы поверх выреза обоев</string>
+    <string name="clock_front_minute">Минуты поверх выреза обоев</string>
     <string name="analog_hands">Стрелки</string>
-    <string name="date_title">Дата</string>
+    <string name="date_title">Экран блокировки</string>
     <string name="analog_size">Размер</string>
     <string name="clock_size_value">%1$d%%</string>
     <string name="date_hide">Скрыть дату</string>
     <string name="date_font">Шрифт часов для даты</string>
+    <string name="lock_icon_hide">Скрыть замок</string>
 </resources>

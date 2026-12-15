@@ -40,11 +40,11 @@ final class FontThumb extends Drawable {
 
     /** Null when the font cannot be loaded; the caller then keeps vivo's picture. */
     static Drawable create(ImageView iv, String id, int weight) {
-        Typeface tf = typeface(id, weight);
-        if (tf == null) return null;
         Context c = iv.getContext();
         int color = sampleColor(iv.getDrawable(), isNight(c) ? Color.WHITE : Color.BLACK);
         int size = Math.round(54 * c.getResources().getDisplayMetrics().density);
+        Typeface tf = typeface(id, weight);
+        if (tf == null) return null;
         if (BigClock.ID.equals(id)) {
             Drawable thumb = BigClock.thumbnail(color, size);
             if (thumb != null) return thumb;

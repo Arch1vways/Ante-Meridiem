@@ -42,10 +42,22 @@
     <string name="layout_title">Layout</string>
     <string name="layout_digital">Digital</string>
     <string name="layout_analog">Analog</string>
+    <string name="layout_big_clock" translatable="false">HyperOS</string>
+    <string name="layout_compact">Compact</string>
+    <string name="big_clock_style_stacked">Stacked</string>
+    <string name="big_clock_style_tall">Tall</string>
+    <string name="big_clock_style_outline">Outline</string>
+    <string name="big_clock_style_poster">Poster</string>
+    <string name="big_clock_outline_hour">Outline hours</string>
+    <string name="big_clock_outline_minute">Outline minutes</string>
+    <string name="big_clock_dim_minute">Transparent minutes</string>
+    <string name="clock_front_hour">Hours above wallpaper cutout</string>
+    <string name="clock_front_minute">Minutes above wallpaper cutout</string>
     <string name="analog_hands">Clock hands</string>
-    <string name="date_title">Date</string>
+    <string name="date_title">Lock screen</string>
     <string name="analog_size">Size</string>
     <string name="clock_size_value">%1$d%%</string>
     <string name="date_hide">Hide date</string>
     <string name="date_font">Clock font for the date</string>
+    <string name="lock_icon_hide">Hide lock icon</string>
 </resources>

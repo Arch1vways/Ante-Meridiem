@@ -70,9 +70,20 @@ public final class FontsProvider extends ContentProvider {
             b.putBoolean(AnalogClock.KEY_ANALOG, store().analogLayout());
             b.putBoolean(AnalogClock.KEY_HANDS, store().analogHands());
             b.putInt(AnalogClock.KEY_SCALE, store().analogScale());
+            b.putBoolean(HyperBigClock.KEY_ENABLED, store().bigClockLayout());
+            b.putInt(HyperBigClock.KEY_STYLE, store().bigClockStyle());
+            b.putInt(HyperBigClock.KEY_SCALE, store().bigClockScale());
+            b.putBoolean(HyperBigClock.KEY_OUTLINE_HOUR, store().bigClockOutlineHour());
+            b.putBoolean(HyperBigClock.KEY_OUTLINE_MINUTE, store().bigClockOutlineMinute());
+            b.putBoolean(HyperBigClock.KEY_DIM_MINUTE, store().bigClockDimMinute());
+            b.putBoolean(CompactClock.KEY_ENABLED, store().compactClockLayout());
+            b.putInt(CompactClock.KEY_SCALE, store().compactClockScale());
+            b.putBoolean(HyperBigClock.KEY_FRONT_HOUR, store().clockFrontHour());
+            b.putBoolean(HyperBigClock.KEY_FRONT_MINUTE, store().clockFrontMinute());
             b.putInt(ClockLayout.KEY_DIGITAL_SCALE, store().digitalScale());
             b.putBoolean(ClockLayout.KEY_DATE_HIDDEN, store().dateHidden());
             b.putBoolean(ClockLayout.KEY_DATE_FONT, store().dateFont());
+            b.putBoolean(ClockLayout.KEY_LOCK_ICON_HIDDEN, store().lockIconHidden());
             return b;
         }
         return null;

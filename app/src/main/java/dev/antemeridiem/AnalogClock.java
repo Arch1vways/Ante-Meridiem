@@ -59,8 +59,20 @@ import io.github.libxposed.api.XposedInterface.Hooker;
  */
 final class AnalogClock {
     private static final String ROOT = "com.vivo.systemuiplugin.keyguard.time.style.";
-    /** Hour view (gets the dial) and the matching minute view (gets emptied). */
-    private static final String[][] PAIRS = {{"hourView", "minuteView"}, {"hourViewDof", "minuteViewDof"}};
+    /** Base and DOF clock TextView field groups across OriginOS 6/7 (S1..S12): first entry is primary, rest are emptied. */
+    private static final String[][] BASE_GROUPS = {
+            {"hourView", "minuteView", "colonView"},                                                   // S1, S2, S3, S5, S6
+            {"hourTextView"},                                                                          // S7, S12
+            {"mHourTextView", "mMinuteTextView"},                                                      // S8
+            {"mHourFirstView", "mHourSecondView", "mMinuteFirstView", "mMinuteSecondView", "colonView"}, // S9, S11
+            {"hourFirstView", "hourSecondView", "minuteFirstView", "minuteSecondView", "colonView"},     // S10
+    };
+    private static final String[][] DOF_GROUPS = {
+            {"hourViewDof", "minuteViewDof", "colonViewDof"},                                                      // S1, S2, S3, S5, S6, S8
+            {"hourTextViewDof"},                                                                                   // S7, S12
+            {"mHourFirstViewDof", "mHourSecondViewDof", "mMinuteFirstViewDof", "mMinuteSecondViewDof", "colonViewDof"}, // S9, S11
+            {"hourFirstViewDof", "hourSecondViewDof", "minuteFirstViewDof", "minuteSecondViewDof", "colonViewDof"},     // S10
+    };
     static final String KEY_ANALOG = "analog", KEY_HANDS = "hands", KEY_SCALE = "clock_scale";
     static final int MIN_SCALE = 50, MAX_SCALE = 150, DEFAULT_SCALE = 100;
 
@@ -96,14 +108,31 @@ final class AnalogClock {
 
     /** How a tracked clock TextView is drawn. */
     static final class Role {
-        final boolean primary, aod;
+        final boolean primary, aod, dof;
         final WeakReference<TextView> partner;
+        final List<WeakReference<TextView>> digits;
         final WeakReference<Object> component;
 
         Role(boolean primary, boolean aod, TextView partner, Object component) {
+            this(primary, aod, false, partner, null, component);
+        }
+
+        Role(boolean primary, boolean aod, boolean dof, TextView partner, Object component) {
+            this(primary, aod, dof, partner, null, component);
+        }
+
+        Role(boolean primary, boolean aod, boolean dof, TextView partner, List<TextView> digits, Object component) {
             this.primary = primary;
             this.aod = aod;
+            this.dof = dof;
             this.partner = new WeakReference<>(partner);
+            if (digits != null && !digits.isEmpty()) {
+                List<WeakReference<TextView>> refs = new ArrayList<>(digits.size());
+                for (TextView tv : digits) refs.add(new WeakReference<>(tv));
+                this.digits = refs;
+            } else {
+                this.digits = null;
+            }
             this.component = new WeakReference<>(component);
         }
     }
@@ -131,22 +160,53 @@ final class AnalogClock {
         @Override public void onViewDetachedFromWindow(View v) { TICKING.remove(v); }
     };
     private static final View.OnLayoutChangeListener CLOCK_LAYOUT = (v, l, t, r, b, ol, ot, or, ob) -> {
-        if (!AnalogClock.analog || l == r || t == b) return;
+        if ((!AnalogClock.analog && !HyperBigClock.enabled && !CompactClock.enabled) || l == r || t == b) return;
         try {
             TextView text = (TextView) v;
             Role role = TRACKED.get(text);
             if (role == null || !role.primary) return;
             boolean aod = role.aod || inAod(text);
             CharSequence value = text.getText();
-            DialSpan[] spans = value instanceof Spanned
-                    ? ((Spanned) value).getSpans(0, value.length(), DialSpan.class) : new DialSpan[0];
-            if (spans.length == 0 || spans[0].dial != dialSize(text, aod) || spans[0].aod != aod) apply(text, role, true);
+            if (AnalogClock.analog) {
+                DialSpan[] spans = value instanceof Spanned
+                        ? ((Spanned) value).getSpans(0, value.length(), DialSpan.class) : new DialSpan[0];
+                if (spans.length == 0 || spans[0].dial != dialSize(text, aod) || spans[0].aod != aod) apply(text, role, true);
+            } else if (HyperBigClock.enabled) {
+                HyperBigClockHook.BigClockSpan[] spans = value instanceof Spanned
+                        ? ((Spanned) value).getSpans(0, value.length(), HyperBigClockHook.BigClockSpan.class)
+                        : new HyperBigClockHook.BigClockSpan[0];
+                int wantW = HyperBigClock.boxWidth(text, aod, HyperBigClock.scale);
+                int wantMaxH = HyperBigClock.maxBoxHeight(text);
+                if (spans.length == 0 || spans[0].boxWidth != wantW || spans[0].maxHeight != wantMaxH
+                        || spans[0].aod != aod || spans[0].style != HyperBigClock.style
+                        || spans[0].percent != HyperBigClock.scale
+                        || spans[0].showDate != !ClockLayout.dateHidden
+                        || spans[0].outlineHour != HyperBigClock.outlineHour
+                        || spans[0].outlineMinute != HyperBigClock.outlineMinute
+                        || spans[0].dimMinute != HyperBigClock.dimMinute
+                        || spans[0].useDateFont != ClockLayout.dateFont) {
+                    apply(text, role, true);
+                }
+            } else if (CompactClock.enabled) {
+                CompactClockHook.CompactClockSpan[] spans = value instanceof Spanned
+                        ? ((Spanned) value).getSpans(0, value.length(), CompactClockHook.CompactClockSpan.class)
+                        : new CompactClockHook.CompactClockSpan[0];
+                int wantW = CompactClock.boxWidth(text);
+                if (spans.length == 0 || spans[0].boxWidth != wantW || spans[0].aod != aod
+                        || spans[0].percent != CompactClock.scale
+                        || spans[0].showDate != !ClockLayout.dateHidden
+                        || spans[0].typeface != text.getTypeface()
+                        || !java.util.Objects.equals(spans[0].variationSettings, text.getFontVariationSettings())) {
+                    apply(text, role, true);
+                }
+            }
         } catch (Throwable e) { HookEntry.log("analog layout", e); }
     };
 
     /** Settings from the app; digital until the first answer arrives. */
     static volatile boolean analog, hands = true;
     static volatile int scale = DEFAULT_SCALE;
+    private static volatile boolean hasFetched;
     private static volatile long fetchedAt = Long.MIN_VALUE / 2;
     private static boolean reapplyPosted;
 
@@ -154,10 +214,10 @@ final class AnalogClock {
 
     // ------------------------------------------------------------------ installation
 
-    /** S1..S3 time components go through {@link BigClock}'s hooks; other style numbers are hooked here. */
+    /** S1..S3 time components go through {@link BigClock}'s hooks; other style numbers (OS 6: S4..S9, OS 7: S10..S12) are hooked here. */
     static void install(ClassLoader loader) {
         hookSetText();
-        for (int n = 4; n <= 9; n++) {
+        for (int n = 4; n <= 12; n++) {
             Class<?> type;
             try {
                 type = Class.forName(ROOT + "s" + n + ".S" + n + "TimeComponent", false, loader);
@@ -173,7 +233,7 @@ final class AnalogClock {
                 } catch (Throwable t) { HookEntry.log("analog component", t); }
                 return result;
             };
-            for (String method : new String[]{"updateFont", "updateTime"}) {
+            for (String method : new String[]{"initView", "initDofView", "updateFont", "updateTime"}) {
                 try {
                     HookEntry.interceptMethods(type, method, hook);
                 } catch (Throwable t) { HookEntry.log("analog " + type.getName() + "." + method, t); }
@@ -255,7 +315,7 @@ final class AnalogClock {
 
     static boolean enabled() {
         if (!FETCHING.get() && SystemClock.uptimeMillis() - fetchedAt > REFRESH_MS) refreshAsync();
-        return analog;
+        return analog || HyperBigClock.enabled || CompactClock.enabled;
     }
 
     private static Handler main() {
@@ -287,20 +347,39 @@ final class AnalogClock {
                     }
                     fetchedAt = SystemClock.uptimeMillis();
                     if (b != null) {
+                        hasFetched = true;
                         Bundle settings = b;
                         main().post(() -> {
-                            update(settings.getBoolean(KEY_ANALOG, false), settings.getBoolean(KEY_HANDS, true),
-                                    settings.getInt(KEY_SCALE, DEFAULT_SCALE));
                             ClockLayout.update(settings.getBoolean(ClockLayout.KEY_DATE_HIDDEN, false),
                                     settings.getBoolean(ClockLayout.KEY_DATE_FONT, false),
-                                    settings.getInt(ClockLayout.KEY_DIGITAL_SCALE, ClockLayout.DEFAULT_DIGITAL_SCALE));
+                                    settings.getInt(ClockLayout.KEY_DIGITAL_SCALE, ClockLayout.DEFAULT_DIGITAL_SCALE),
+                                    settings.getBoolean(ClockLayout.KEY_LOCK_ICON_HIDDEN, false));
+                            update(settings.getBoolean(KEY_ANALOG, false), settings.getBoolean(KEY_HANDS, true),
+                                    settings.getInt(KEY_SCALE, DEFAULT_SCALE));
+                            int bigStyle = settings.getInt(HyperBigClock.KEY_STYLE, HyperBigClock.DEFAULT_STYLE);
+                            HyperBigClockHook.update(settings.getBoolean(HyperBigClock.KEY_ENABLED, false),
+                                    bigStyle,
+                                    settings.getInt(HyperBigClock.KEY_SCALE, HyperBigClock.DEFAULT_SCALE),
+                                    settings.getBoolean(HyperBigClock.KEY_OUTLINE_HOUR, false),
+                                    settings.getBoolean(HyperBigClock.KEY_OUTLINE_MINUTE,
+                                            bigStyle == HyperBigClock.STYLE_OUTLINE),
+                                    settings.getBoolean(HyperBigClock.KEY_DIM_MINUTE, true));
+                            CompactClockHook.update(
+                                    settings.getBoolean(CompactClock.KEY_ENABLED, false),
+                                    settings.getInt(CompactClock.KEY_SCALE, CompactClock.DEFAULT_SCALE));
+                            HyperBigClockHook.updateFrontLayers(
+                                    settings.getBoolean(HyperBigClock.KEY_FRONT_HOUR, false),
+                                    settings.getBoolean(HyperBigClock.KEY_FRONT_MINUTE, false));
+                            DepthEffectHook.onClockSettingsChanged();
                         });
                     }
                 }
             } catch (Throwable e) {
                 HookEntry.log("analog settings", e);
             } finally {
-                fetchedAt = SystemClock.uptimeMillis();
+                fetchedAt = hasFetched
+                        ? SystemClock.uptimeMillis()
+                        : SystemClock.uptimeMillis() - REFRESH_MS + 1_500L;
                 FETCHING.set(false);
                 // A notification may arrive between the last loop check and releasing FETCHING.
                 if (ctx != null && AGAIN.get()) refreshAsync();
@@ -312,6 +391,44 @@ final class AnalogClock {
 
     static int clampScale(int percent) {
         return Math.max(MIN_SCALE, Math.min(MAX_SCALE, percent));
+    }
+
+    /**
+     * Synchronously populates the volatile clock settings once when a hook (such as depth-effect rect
+     * resolution in Themes) runs before {@link #refreshAsync()} has returned its first response.
+     */
+    static void ensureLoaded(Context context) {
+        if (hasFetched) return;
+        Context ctx = context != null ? context : HookEntry.appContext();
+        if (ctx == null) return;
+        try {
+            Bundle b = ctx.getContentResolver().call(FontsProvider.CONTENT_URI, FontsProvider.METHOD_CLOCK, null, null);
+            if (b == null) return;
+            ClockLayout.dateHidden = b.getBoolean(ClockLayout.KEY_DATE_HIDDEN, false);
+            ClockLayout.dateFont = b.getBoolean(ClockLayout.KEY_DATE_FONT, false);
+            ClockLayout.lockIconHidden = b.getBoolean(ClockLayout.KEY_LOCK_ICON_HIDDEN, false);
+            ClockLayout.digitalScale = ClockLayout.clampScale(
+                    b.getInt(ClockLayout.KEY_DIGITAL_SCALE, ClockLayout.DEFAULT_DIGITAL_SCALE));
+            analog = b.getBoolean(KEY_ANALOG, false);
+            hands = b.getBoolean(KEY_HANDS, true);
+            scale = clampScale(b.getInt(KEY_SCALE, DEFAULT_SCALE));
+            int bigStyle = HyperBigClock.clampStyle(b.getInt(HyperBigClock.KEY_STYLE, HyperBigClock.DEFAULT_STYLE));
+            HyperBigClock.enabled = b.getBoolean(HyperBigClock.KEY_ENABLED, false);
+            HyperBigClock.style = bigStyle;
+            HyperBigClock.scale = HyperBigClock.clampScale(
+                    b.getInt(HyperBigClock.KEY_SCALE, HyperBigClock.DEFAULT_SCALE));
+            HyperBigClock.outlineHour = b.getBoolean(HyperBigClock.KEY_OUTLINE_HOUR, false);
+            HyperBigClock.outlineMinute = b.getBoolean(HyperBigClock.KEY_OUTLINE_MINUTE,
+                    bigStyle == HyperBigClock.STYLE_OUTLINE);
+            HyperBigClock.dimMinute = b.getBoolean(HyperBigClock.KEY_DIM_MINUTE, true);
+            CompactClock.enabled = b.getBoolean(CompactClock.KEY_ENABLED, false);
+            CompactClock.scale = CompactClock.clampScale(
+                    b.getInt(CompactClock.KEY_SCALE, CompactClock.DEFAULT_SCALE));
+            HyperBigClock.frontHour = b.getBoolean(HyperBigClock.KEY_FRONT_HOUR, false);
+            HyperBigClock.frontMinute = b.getBoolean(HyperBigClock.KEY_FRONT_MINUTE, false);
+            hasFetched = true;
+            fetchedAt = SystemClock.uptimeMillis();
+        } catch (Throwable ignored) { }
     }
 
     static void update(boolean analogLayout, boolean showHands, int percent) {
@@ -352,7 +469,7 @@ final class AnalogClock {
 
     // ------------------------------------------------------------------ lock screen components
 
-    /** Remembers the clock views of a time component (hour view with its minute partner). */
+    /** Remembers the clock views of a time component (single, dual, or 4-digit styles across S1..S12). */
     static void attach(Object component) {
         if (component == null) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -361,21 +478,95 @@ final class AnalogClock {
         }
         COMPONENTS.add(component);
         ClockLayout.component(component);
-        for (String[] pair : PAIRS) {
-            TextView hour = textField(component, pair[0]), minute = textField(component, pair[1]);
-            if (hour != null) track(hour, new Role(true, false, minute, component));
-            if (minute != null) track(minute, new Role(false, false, hour, component));
+        attachGroup(component, BASE_GROUPS, false);
+        attachGroup(component, DOF_GROUPS, true);
+    }
+
+    private static void attachGroup(Object component, String[][] groups, boolean dof) {
+        for (String[] names : groups) {
+            TextView primary = textField(component, names[0]);
+            if (primary == null) continue;
+            List<TextView> digits = new ArrayList<>(4);
+            digits.add(primary);
+            TextView partner = null;
+            List<TextView> extras = new ArrayList<>(4);
+            for (int i = 1; i < names.length; i++) {
+                TextView tv = textField(component, names[i]);
+                if (tv == null) continue;
+                extras.add(tv);
+                boolean isColon = names[i].toLowerCase(Locale.ROOT).contains("colon");
+                if (!isColon) {
+                    digits.add(tv);
+                    if (partner == null) partner = tv;
+                }
+            }
+            track(primary, new Role(true, false, dof, partner, digits.size() > 2 ? digits : null, component));
+            for (TextView extra : extras) {
+                track(extra, new Role(false, false, dof, primary, null, component));
+            }
+            return;
         }
     }
 
     private static void track(TextView view, Role role) {
         Role old = TRACKED.get(view);
-        if (old != null && old.primary == role.primary && old.aod == role.aod
-                && old.partner.get() == role.partner.get() && old.component.get() == role.component.get()) return;
+        if (old != null && old.primary == role.primary && old.aod == role.aod && old.dof == role.dof
+                && old.partner.get() == role.partner.get() && old.component.get() == role.component.get()
+                && sameDigits(old.digits, role.digits)) return;
         TRACKED.put(view, role);
         if (old == null) {
             view.addOnAttachStateChangeListener(CLOCK_ATTACH);
             view.addOnLayoutChangeListener(CLOCK_LAYOUT);
+        }
+    }
+
+    private static boolean sameDigits(List<WeakReference<TextView>> a, List<WeakReference<TextView>> b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            if (a.get(i).get() != b.get(i).get()) return false;
+        }
+        return true;
+    }
+
+    /** Primary clock view of a component (base or DOF layer), across S1..S12. */
+    static TextView primaryView(Object component, boolean dof) {
+        if (component == null) return null;
+        for (String[] names : dof ? DOF_GROUPS : BASE_GROUPS) {
+            TextView tv = textField(component, names[0]);
+            if (tv != null) return tv;
+        }
+        return null;
+    }
+
+    /** Secondary minute view of a dual-view component (S3/S8), or null for single-view / 4-digit components. */
+    static TextView minuteView(Object component, boolean dof) {
+        if (component == null) return null;
+        for (String[] names : dof ? DOF_GROUPS : BASE_GROUPS) {
+            TextView primary = textField(component, names[0]);
+            if (primary == null) continue;
+            if (names.length == 2 || (names.length == 3 && names[2].toLowerCase(Locale.ROOT).contains("colon"))) {
+                return textField(component, names[1]);
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /** Redraws every tracked clock view immediately (e.g. when AOD or cutout front-layer toggles change). */
+    static void invalidateTrackedClocks() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main().post(AnalogClock::invalidateTrackedClocks);
+            return;
+        }
+        List<TextView> views;
+        synchronized (TRACKED) {
+            views = new ArrayList<>(TRACKED.keySet());
+        }
+        for (TextView v : views) {
+            try {
+                if (v != null && v.isAttachedToWindow()) v.invalidate();
+            } catch (Throwable ignored) { }
         }
     }
 
@@ -385,12 +576,20 @@ final class AnalogClock {
             main().post(() -> render(component));
             return;
         }
-        for (String[] pair : PAIRS) {
-            for (String name : pair) {
+        renderGroup(component, BASE_GROUPS);
+        renderGroup(component, DOF_GROUPS);
+    }
+
+    private static void renderGroup(Object component, String[][] groups) {
+        for (String[] names : groups) {
+            TextView first = textField(component, names[0]);
+            if (first == null) continue;
+            for (String name : names) {
                 TextView v = textField(component, name);
                 Role role = v != null ? TRACKED.get(v) : null;
                 if (role != null) apply(v, role, true);
             }
+            return;
         }
     }
 
@@ -414,9 +613,10 @@ final class AnalogClock {
         synchronized (TRACKED) {
             views = new ArrayList<>(TRACKED.entrySet());
         }
+        boolean custom = analog || HyperBigClock.enabled || CompactClock.enabled;
         for (Map.Entry<TextView, Role> e : views) {
             try {
-                if (analog) apply(e.getKey(), e.getValue(), true);
+                if (custom) apply(e.getKey(), e.getValue(), true);
                 else strip(e.getKey());
             } catch (Throwable t) { HookEntry.log("analog reapply", t); }
         }
@@ -424,7 +624,7 @@ final class AnalogClock {
         synchronized (COMPONENTS) {
             components = new ArrayList<>(COMPONENTS);
         }
-        if (!analog) {
+        if (!custom) {
             for (Object c : components) {
                 try { BigClock.reapply(c); } catch (Throwable t) { HookEntry.log("analog restore", t); }
             }
@@ -433,7 +633,7 @@ final class AnalogClock {
         synchronized (AOD_ROOTS) {
             roots = new ArrayList<>(AOD_ROOTS);
         }
-        if (analog) {
+        if (custom) {
             for (View r : roots) {
                 try { scanAod(r); } catch (Throwable t) { HookEntry.log("analog AOD rescan", t); }
             }
@@ -614,7 +814,7 @@ final class AnalogClock {
             main().post(() -> trackedTextChanged(view));
             return;
         }
-        if (!analog || WRITING.get()) return;
+        if ((!analog && !HyperBigClock.enabled && !CompactClock.enabled) || WRITING.get()) return;
         Role role = TRACKED.get(view);
         if (role == null) return;
         apply(view, role, false);
@@ -623,7 +823,7 @@ final class AnalogClock {
         if (!role.primary && other != null && other.primary) apply(partner, other, true);
     }
 
-    /** Replaces the view's text layout by the dial (hour view) or by nothing (minute view). */
+    /** Replaces the view's text layout by the dial or HyperOS Big Clock (hour view) or by nothing (minute view). */
     static void apply(TextView view, Role role, boolean force) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main().post(() -> apply(view, role, force));
@@ -633,27 +833,59 @@ final class AnalogClock {
         if (current == null || current.length() == 0) return;
         CharSequence original = originalSource(current);
         boolean aod = role.aod || inAod(view);
+        boolean useBigClock = !analog && HyperBigClock.enabled;
+        boolean useCompact = !analog && !useBigClock && CompactClock.enabled;
         if (!force && current instanceof Spanned) {
             OwnSpan[] old = ((Spanned) current).getSpans(0, current.length(), OwnSpan.class);
-            if (old.length == 1 && old[0].original == original
-                    && (role.primary ? old[0] instanceof DialSpan && ((DialSpan) old[0]).aod == aod
-                    : old[0] instanceof BlankSpan)) return;
+            if (old.length == 1 && old[0].original == original) {
+                if (!role.primary && old[0] instanceof BlankSpan) return;
+                if (role.primary && !useBigClock && !useCompact && old[0] instanceof DialSpan && ((DialSpan) old[0]).aod == aod) return;
+                if (role.primary && useBigClock && old[0] instanceof HyperBigClockHook.BigClockSpan) {
+                    HyperBigClockHook.BigClockSpan b = (HyperBigClockHook.BigClockSpan) old[0];
+                    if (b.aod == aod && b.style == HyperBigClock.style && b.percent == HyperBigClock.scale
+                            && b.showDate == !ClockLayout.dateHidden
+                            && b.outlineHour == HyperBigClock.outlineHour
+                            && b.outlineMinute == HyperBigClock.outlineMinute
+                            && b.dimMinute == HyperBigClock.dimMinute
+                            && b.useDateFont == ClockLayout.dateFont
+                            && b.dofLayer == role.dof) return;
+                }
+                if (role.primary && useCompact && old[0] instanceof CompactClockHook.CompactClockSpan) {
+                    CompactClockHook.CompactClockSpan cs = (CompactClockHook.CompactClockSpan) old[0];
+                    if (cs.aod == aod && cs.percent == CompactClock.scale
+                            && cs.showDate == !ClockLayout.dateHidden
+                            && cs.typeface == view.getTypeface()
+                            && java.util.Objects.equals(cs.variationSettings, view.getFontVariationSettings())) return;
+                }
+            }
         }
         // A line break would split the span into two paragraphs: the same number of characters, on one line.
         SpannableString text = new SpannableString(original.toString().replace('\n', ' ').replace('\r', ' '));
         copySpans(original, text);
         OwnSpan span;
         if (role.primary) {
-            TextView partner = role.partner.get();
-            int[] time = parseTime(original, partner != null ? originalText(partner.getText()) : null);
-            int full = dialSize(view, aod);
-            Bitmap[] big = BigClock.digitsFor(role.component.get());
-            // the ring and the digit height are found once here: drawing them again must not measure or search
-            DialSpan dial = new DialSpan(original, full, time[0], time[1], aod, big, view.getPaint(), scale);
-            DialSpan[] old = current instanceof Spanned
-                    ? ((Spanned) current).getSpans(0, current.length(), DialSpan.class) : new DialSpan[0];
-            if (old.length > 0) dial.layer = old[0].layer;   // one hands bitmap per view, not a new one every minute
-            span = dial;
+            int[] time = parseRoleTime(original, role);
+            if (useBigClock) {
+                int w = HyperBigClock.boxWidth(view, aod, HyperBigClock.scale);
+                int maxH = HyperBigClock.maxBoxHeight(view);
+                span = new HyperBigClockHook.BigClockSpan(original, w, maxH, time[0], time[1], aod,
+                        HyperBigClock.style, HyperBigClock.scale, !ClockLayout.dateHidden,
+                        HyperBigClock.outlineHour, HyperBigClock.outlineMinute, HyperBigClock.dimMinute,
+                        role.dof, role.component.get(), view.getContext());
+            } else if (useCompact) {
+                int w = CompactClock.boxWidth(view);
+                span = new CompactClockHook.CompactClockSpan(original, w, time[0], time[1], aod,
+                        CompactClock.scale, !ClockLayout.dateHidden, view.getPaint());
+            } else {
+                int full = dialSize(view, aod);
+                Bitmap[] big = BigClock.digitsFor(role.component.get());
+                // the ring and the digit height are found once here: drawing them again must not measure or search
+                DialSpan dial = new DialSpan(original, full, time[0], time[1], aod, big, view.getPaint(), scale);
+                DialSpan[] old = current instanceof Spanned
+                        ? ((Spanned) current).getSpans(0, current.length(), DialSpan.class) : new DialSpan[0];
+                if (old.length > 0) dial.layer = old[0].layer;   // one hands bitmap per view, not a new one every minute
+                span = dial;
+            }
         } else {
             span = new BlankSpan(original);
         }
@@ -779,6 +1011,21 @@ final class AnalogClock {
             if (d >= 0) b.append((char) ('0' + d));
         }
         return b.toString();
+    }
+
+    private static int[] parseRoleTime(CharSequence original, Role role) {
+        if (role.digits != null && role.digits.size() == 4) {
+            StringBuilder sb = new StringBuilder(4);
+            for (int i = 0; i < 4; i++) {
+                TextView cell = role.digits.get(i).get();
+                CharSequence src = i == 0 ? original : (cell != null ? originalText(cell.getText()) : "");
+                String d = digits(src);
+                if (!d.isEmpty()) sb.append(d.charAt(0));
+            }
+            if (sb.length() == 4) return parseTime(sb.toString(), null);
+        }
+        TextView partner = role.partner.get();
+        return parseTime(original, partner != null ? originalText(partner.getText()) : null);
     }
 
     /** Hour and minute shown by the clock text ("10:08", or "10" + "08"); the current time when unreadable. */
@@ -945,6 +1192,7 @@ final class AnalogClock {
     private static void drawDial(Canvas canvas, Paint source, float cx, float cy, float digit, float ring,
             int hour, int minute, boolean withHands, boolean aod, Bitmap[] big, HandLayer layer, Paint p, Rect r) {
         p.set(source);
+        if (aod || AdaptiveClock.inAod) p.clearShadowLayer();
         p.setTextAlign(Paint.Align.LEFT);
         float base = source.getTextSize() > 0 ? source.getTextSize() : 100f;
         p.setTextSize(base);

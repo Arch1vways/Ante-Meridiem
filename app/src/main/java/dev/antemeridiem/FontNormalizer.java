@@ -106,9 +106,31 @@ final class FontNormalizer {
     static float normalize(File in, File out) throws IOException {
         Digits d = measure(in);
         Digits bounds = clockBounds(in);
-        FontResolver.copyFile(in, out);
+        copyFile(in, out);
         try (RandomAccessFile f = new RandomAccessFile(out, "rw")) {
             return patch(f, d, bounds, scaleFor(d.top, d.bottom, d.advance));
+        }
+    }
+
+    private static void copyFile(File in, File out) throws IOException {
+        File tmp = File.createTempFile(out.getName() + "-", ".tmp", out.getAbsoluteFile().getParentFile());
+        try {
+            long total = 0;
+            try (java.io.InputStream is = new java.io.FileInputStream(in);
+                 java.io.OutputStream os = new java.io.FileOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > FontStore.MAX_FONT_BYTES) throw new IOException("font too large");
+                    os.write(buf, 0, n);
+                }
+            }
+            java.nio.file.Files.move(tmp.toPath(), out.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            if (tmp.exists() && !tmp.delete()) tmp.deleteOnExit();
         }
     }
 

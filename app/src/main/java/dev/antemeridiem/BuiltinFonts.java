@@ -32,8 +32,10 @@ final class BuiltinFonts {
         add(l, "new_york_soft", "New York Soft", APPLE, "otf", 300, 1000, 400);
         add(l, "adt_slab", "ADT Slab", APPLE, "otf", 300, 1000, 400);
         add(l, "adt_slab_soft", "ADT Slab Soft", APPLE, "otf", 300, 1000, 400);
-        // Samsung AOD fonts, without Stretch and closely repeating fixed/mono variants.
+        // Samsung AOD fonts, including Adaptive (Horizontal / Vertical) whose HEGT axis adapts to wallpaper objects.
         // The two extra axes in some files are preserved, but the editor exposes only 'wght'.
+        add(l, "samsung_adaptive_hozt", "One UI Adaptive (Horizontal)", SAMSUNG, "ttf", 1, 1000, 400);
+        add(l, "samsung_adaptive_vert", "One UI Adaptive (Vertical)", SAMSUNG, "ttf", 1, 1000, 400);
         add(l, "samsung_big_clock", "Big Clock (Beta)", SAMSUNG, "ttf", 0, 0, 0);
         add(l, "samsung_capriola", "Capriola", SAMSUNG, "ttf", 0, 0, 0);
         add(l, "samsung_clock_classic", "Clock Classic", SAMSUNG, "ttf", 0, 0, 0);
@@ -61,6 +63,8 @@ final class BuiltinFonts {
         // Lock screen fonts of other Android skins (OneUI-Lockscreen-Font-EXT)
         add(l, "pixel_inflate", "Google Pixel Inflate", GOOGLE, "ttf", 0, 1000, 0);
         add(l, "mi_serif", "Mi Serif", XIAOMI, "ttf", 150, 700, 330);
+        add(l, "hyperos_neumatic", "HyperOS Big Clock", XIAOMI, "otf", 0, 0, 0);
+        add(l, "hyperos_heading_now", "HyperOS Tall Clock", XIAOMI, "otf", 0, 0, 0);
         add(l, "oppo_clock", "OPPO Big Clock", OPPO, "ttf", 1, 1000, 700);
         add(l, "harmony_bold", "HarmonyOS Sans Super Bold", HUAWEI, "ttf", 0, 0, 0);
         add(l, "nothing_ntype", "Nothing NType 82", NOTHING, "ttf", 0, 0, 0);

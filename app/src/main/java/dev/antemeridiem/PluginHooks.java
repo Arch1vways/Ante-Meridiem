@@ -53,6 +53,8 @@ final class PluginHooks {
     // Includes derived instances used by clock animations. Weak keys do not retain old Typefaces.
     private static final Set<Typeface> MODULE_TYPEFACES = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final java.util.Map<Object, String> ADAPTIVE_BUILDERS = Collections.synchronizedMap(
+            new WeakHashMap<>());
 
     private PluginHooks() { }
 
@@ -64,16 +66,25 @@ final class PluginHooks {
         Hooker redirect = chain -> {
             Object[] args = chain.getArgs().toArray();
             if (args.length > 0) {
-                Object replaced = args[0];
+                Object rawArg = args[0];
+                Object replaced = rawArg;
                 try {
-                    replaced = redirectArg(args[0]);
+                    replaced = redirectArg(rawArg);
                 } catch (Throwable t) {
                     HookEntry.log("redirect", t);
                 }
-                if (replaced != args[0]) {
+                if (replaced != rawArg) {
                     args[0] = replaced;
                     Object result = chain.proceed(args);
-                    if (result instanceof Typeface && result != Typeface.DEFAULT) rememberTypeface((Typeface) result);
+                    String id = rawArg instanceof String ? FontSpec.idFromPath(rawArg)
+                            : rawArg instanceof File ? FontSpec.idFromPath(((File) rawArg).getPath().replace(File.separatorChar, '/')) : null;
+                    if (chain.getThisObject() instanceof Typeface.Builder && AdaptiveClock.isAdaptiveId(id)) {
+                        ADAPTIVE_BUILDERS.put(chain.getThisObject(), id);
+                    }
+                    if (result instanceof Typeface && result != Typeface.DEFAULT) {
+                        rememberTypeface((Typeface) result);
+                        if (AdaptiveClock.isAdaptiveId(id)) AdaptiveClock.rememberTypeface((Typeface) result, id, 400);
+                    }
                     return result;
                 }
             }
@@ -85,9 +96,43 @@ final class PluginHooks {
             HookEntry.log("Typeface.Builder", t);
         }
         try {
+            HookEntry.interceptMethods(Typeface.Builder.class, "build", chain -> {
+                Object result = chain.proceed();
+                try {
+                    String id = ADAPTIVE_BUILDERS.get(chain.getThisObject());
+                    if (id != null && result instanceof Typeface && result != Typeface.DEFAULT) {
+                        rememberTypeface((Typeface) result);
+                        AdaptiveClock.rememberTypeface((Typeface) result, id, 400);
+                    }
+                } catch (Throwable t) { HookEntry.log("Typeface.Builder.build", t); }
+                return result;
+            });
+        } catch (Throwable t) {
+            HookEntry.log("Typeface.Builder.build", t);
+        }
+        try {
             HookEntry.interceptMethods(Typeface.class, "createFromFile", redirect);
         } catch (Throwable t) {
             HookEntry.log("Typeface.createFromFile", t);
+        }
+        try {
+            HookEntry.interceptMethods(Typeface.class, "create", chain -> {
+                Object result = chain.proceed();
+                try {
+                    List<Object> a = chain.getArgs();
+                    if (!a.isEmpty() && a.get(0) instanceof Typeface && result instanceof Typeface && result != Typeface.DEFAULT) {
+                        Typeface base = (Typeface) a.get(0);
+                        if (isModuleTypeface(base)) rememberTypeface((Typeface) result);
+                        if (AdaptiveClock.isAdaptiveTypeface(base)) {
+                            int w = a.size() >= 2 && a.get(1) instanceof Integer ? (Integer) a.get(1) : 0;
+                            AdaptiveClock.rememberDerivedTypeface(base, (Typeface) result, w > 50 ? w : 0);
+                        }
+                    }
+                } catch (Throwable t) { HookEntry.log("Typeface.create", t); }
+                return result;
+            });
+        } catch (Throwable t) {
+            HookEntry.log("Typeface.create", t);
         }
     }
 
@@ -137,7 +182,9 @@ final class PluginHooks {
         for (String a : FONT_ADAPTERS) hookAdapter(find(cl, a));
         hookAod(find(cl, AOD_ENTITY));
         BigClock.install(cl);
+        AdaptiveClock.install(cl);
         AnalogClock.install(cl);
+        DepthEffectHook.installPlugin(cl);
         RemoteCatalog.helloAsync();
     }
 
@@ -223,19 +270,25 @@ final class PluginHooks {
 
     private static void hookAllowList(final Class<?> component) {
         if (component == null) return;
-        final Field field = findField(component, "normalFontPathList");
-        if (field != null) {
+        final List<Field> listFields = new ArrayList<>(2);
+        for (String fieldName : new String[]{"normalFontPathList", "individuationFontPathList"}) {
+            Field f = findField(component, fieldName);
+            if (f != null) listFields.add(f);
+        }
+        if (!listFields.isEmpty()) {
             try {
                 HookEntry.interceptConstructors(component, chain -> {
                     Object result = chain.proceed();
                     try {
                         Object self = chain.getThisObject();
-                        Object v = field.get(self);
-                        if (v instanceof List && !(v instanceof AllowList)) {
-                            field.set(self, new AllowList((List<?>) v));
+                        for (Field field : listFields) {
+                            Object v = field.get(self);
+                            if (v instanceof List && !(v instanceof AllowList)) {
+                                field.set(self, new AllowList((List<?>) v));
+                            }
                         }
                     } catch (Throwable t) {
-                        HookEntry.log("normalFontPathList", t);
+                        HookEntry.log("fontPathList", t);
                     }
                     return result;
                 });
@@ -244,64 +297,87 @@ final class PluginHooks {
             }
         }
         // in case the getter is called before the constructor hook took effect
+        for (String getter : new String[]{"getNormalFontPathList", "getIndividuationFontPathList"}) {
+            try {
+                HookEntry.interceptMethods(component, getter, chain -> {
+                    Object r = chain.proceed();
+                    return r instanceof List && !(r instanceof AllowList) ? new AllowList((List<?>) r) : r;
+                });
+            } catch (Throwable t) {
+                HookEntry.log("hook " + getter, t);
+            }
+        }
+        // Keep time_container_deep (hourViewDof) loaded while "Hours/Minutes in front" is active,
+        // even on live video depth wallpapers where SystemUIPlugin's reverse-support flow calls unloadDof().
         try {
-            HookEntry.interceptMethods(component, "getNormalFontPathList", chain -> {
-                Object r = chain.proceed();
-                return r instanceof List && !(r instanceof AllowList) ? new AllowList((List<?>) r) : r;
+            HookEntry.interceptMethods(component, "unloadDof", chain -> {
+                if (ClockLayout.shouldKeepDofLoaded(chain.getThisObject())) {
+                    return null;
+                }
+                return chain.proceed();
             });
         } catch (Throwable t) {
-            HookEntry.log("hook getNormalFontPathList", t);
+            HookEntry.log("hook unloadDof", t);
         }
     }
 
     // ------------------------------------------------------------------ weight cache isolation
 
-    /** The vivo cache is indexed only by weight, not by font. Preview and lock screen can therefore reuse
-     * a cached Typeface belonging to another font. Keep module fonts (and their animated variations) out of it. */
+    /** The vivo cache is indexed only by weight (OS 6) or ytde (OS 7), not by font. Preview and lock screen can
+     * therefore reuse a cached Typeface belonging to another font. Keep module fonts out of the stock cache and
+     * tag any variation derivatives created through {@code TypefaceCacheUtils}. */
     private static void hookTypefaceCache(Class<?> manager, final Class<?> cache) {
         if (manager == null || cache == null) return;
-        final Method create;
+        Method create = null;
         try {
             create = cache.getDeclaredMethod("createTypefaceForWght", Typeface.class, int.class);
             create.setAccessible(true);
         } catch (ReflectiveOperationException | RuntimeException e) {
             HookEntry.log("weight cache method", e);
-            return;
         }
+        final Method createWght = create;
         try {
             HookEntry.interceptMethods(manager, "getTypeface", chain -> {
                 Object result = chain.proceed();
                 try {
                     List<Object> a = chain.getArgs();
-                    if (!a.isEmpty() && FontSpec.isPseudoPath(a.get(0))) {
-                        String id = FontSpec.idFromPath(a.get(0));
-                        if (result instanceof Typeface && result != Typeface.DEFAULT && FontResolver.realPath(id) != null)
-                            rememberTypeface((Typeface) result);
+                    for (Object arg : a) {
+                        if (FontSpec.isPseudoPath(arg)) {
+                            String id = FontSpec.idFromPath(arg);
+                            if (result instanceof Typeface && result != Typeface.DEFAULT && FontResolver.realPath(id) != null) {
+                                rememberTypeface((Typeface) result);
+                                if (AdaptiveClock.isAdaptiveId(id)) AdaptiveClock.rememberTypeface((Typeface) result, id, 400);
+                            }
+                            break;
+                        }
                     }
                 } catch (Throwable t) { HookEntry.log("remember typeface", t); }
                 return result;
             });
-            HookEntry.interceptMethods(cache, "getTypefaceForWght", chain -> {
-                Object own = null;
-                try {
-                    List<Object> a = chain.getArgs();
-                    if (a.size() >= 4 && a.get(0) instanceof Integer && isModuleTypeface(a.get(1))) {
-                        int weight = (Integer) a.get(0);
-                        own = moduleWeightTypeface(create, chain.getThisObject(), (Typeface) a.get(1), weight);
-                        if (own != null && Boolean.TRUE.equals(a.get(3))) {
-                            try {
-                                Field current = cache.getDeclaredField("mCurrentWght");
-                                current.setAccessible(true);
-                                current.setInt(null, weight);
-                            } catch (ReflectiveOperationException | RuntimeException ignored) { }
+            // OriginOS 6: weight cache keyed only by weight
+            if (createWght != null) {
+                HookEntry.interceptMethods(cache, "getTypefaceForWght", chain -> {
+                    Object own = null;
+                    try {
+                        List<Object> a = chain.getArgs();
+                        if (a.size() >= 4 && a.get(0) instanceof Integer && isModuleTypeface(a.get(1))) {
+                            int weight = (Integer) a.get(0);
+                            own = moduleWeightTypeface(createWght, chain.getThisObject(), (Typeface) a.get(1), weight);
+                            if (own != null && Boolean.TRUE.equals(a.get(3))) {
+                                try {
+                                    Field current = cache.getDeclaredField("mCurrentWght");
+                                    current.setAccessible(true);
+                                    current.setInt(null, weight);
+                                } catch (ReflectiveOperationException | RuntimeException ignored) { }
+                            }
                         }
+                    } catch (Throwable t) {
+                        HookEntry.log("weight cache bypass", t);
+                        own = null;
                     }
-                } catch (Throwable t) {
-                    HookEntry.log("weight cache bypass", t);
-                    own = null;
-                }
-                return own != null ? own : chain.proceed();   // module fonts never go through the stock cache
-            });
+                    return own != null ? own : chain.proceed();   // module fonts never go through the stock cache
+                });
+            }
             HookEntry.interceptMethods(cache, "loadTypefaceForWgth", chain -> {
                 try {
                     List<Object> a = chain.getArgs();
@@ -309,6 +385,37 @@ final class PluginHooks {
                 } catch (Throwable t) { HookEntry.log("weight cache preload", t); }
                 return chain.proceed();
             });
+            // OriginOS 7: ytde cache keyed only by Float ytde; also tag direct variation derivatives
+            HookEntry.interceptMethods(cache, "loadTypefaceForYtde", chain -> {
+                try {
+                    List<Object> a = chain.getArgs();
+                    if (a.size() > 2 && isModuleTypeface(a.get(2))) return null;   // keep module fonts out of ytde cache
+                } catch (Throwable t) { HookEntry.log("ytde cache preload", t); }
+                return chain.proceed();
+            });
+            Hooker tagDerived = chain -> {
+                Object result = chain.proceed();
+                try {
+                    List<Object> a = chain.getArgs();
+                    if (!a.isEmpty() && a.get(0) instanceof Typeface && result instanceof Typeface && result != Typeface.DEFAULT) {
+                        Typeface base = (Typeface) a.get(0);
+                        if (isModuleTypeface(base)) rememberTypeface((Typeface) result);
+                        if (AdaptiveClock.isAdaptiveTypeface(base)) {
+                            int w = 0;
+                            for (int i = 1; i < a.size(); i++) {
+                                if (a.get(i) instanceof Integer && (Integer) a.get(i) > 50) {
+                                    w = (Integer) a.get(i);
+                                    break;
+                                }
+                            }
+                            AdaptiveClock.rememberDerivedTypeface(base, (Typeface) result, w);
+                        }
+                    }
+                } catch (Throwable t) { HookEntry.log("tag variation typeface", t); }
+                return result;
+            };
+            HookEntry.interceptMethods(cache, "createTypefaceForWght", tagDerived);
+            HookEntry.interceptMethods(cache, "createTypefaceForYtdeAndWght", tagDerived);
         } catch (Throwable t) { HookEntry.log("hook weight cache", t); }
     }
 
@@ -327,6 +434,7 @@ final class PluginHooks {
         if (!(result instanceof Typeface)) return null;
         Typeface typeface = (Typeface) result;
         rememberTypeface(typeface);
+        AdaptiveClock.rememberDerivedTypeface(base, typeface, weight);
         return typeface;
     }
 
@@ -361,9 +469,9 @@ final class PluginHooks {
                             } catch (Throwable t) { HookEntry.log("font name", t); }
                         });
                     }
-                    if (!FontSpec.isOurId(id)) return bound;
                     ImageView iv = imageViewOf(args.get(0));
                     if (iv == null) return bound;
+                    if (!FontSpec.isOurId(id)) return bound;
                     Integer weight = readInt(item, "weightDefault");
                     Integer support = readInt(item, "supportWeight");
                     android.graphics.drawable.Drawable thumb = FontThumb.create(iv, id,

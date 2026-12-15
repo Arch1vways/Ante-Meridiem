@@ -66,6 +66,20 @@ final class BigClock {
                     } catch (Throwable t) { HookEntry.log("Big Clock time", t); }
                     return result;
                 });
+                for (String init : new String[]{"initView", "initDofView"}) {
+                    try {
+                        HookEntry.interceptMethods(type, init, chain -> {
+                            Object result = chain.proceed();
+                            Object self = chain.getThisObject();
+                            try {
+                                AnalogClock.attach(self);
+                                if (AnalogClock.enabled()) AnalogClock.render(self);
+                                else if (SELECTED.containsKey(self)) refresh(self, spec, true);
+                            } catch (Throwable t) { HookEntry.log("Big Clock " + init, t); }
+                            return result;
+                        });
+                    } catch (Throwable ignored) { }
+                }
             } catch (Throwable t) { HookEntry.log("Big Clock component " + spec[0], t); }
         }
     }

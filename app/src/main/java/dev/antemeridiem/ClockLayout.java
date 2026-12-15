@@ -2,6 +2,7 @@ package dev.antemeridiem;
 
 import android.appwidget.AppWidgetHostView;
 import android.content.res.Resources;
+import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -9,7 +10,10 @@ import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Layout;
+import android.text.Spannable;
+import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -41,25 +45,44 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class ClockLayout {
     static final String KEY_DATE_HIDDEN = "date_hidden", KEY_DATE_FONT = "date_font",
-            KEY_DIGITAL_SCALE = "digital_scale";
+            KEY_DIGITAL_SCALE = "digital_scale", KEY_LOCK_ICON_HIDDEN = "lock_icon_hidden";
     static final int MIN_DIGITAL_SCALE = 50, MAX_DIGITAL_SCALE = 150, DEFAULT_DIGITAL_SCALE = 100;
+    private static final float ADAPTIVE_BASE_SCALE = 1.5f;
     private static final String VIVO = "com.vivo.";
-    private static final float WIDGET_GAP_DP = 8f, ANALOG_WIDGET_GAP_DP = 5f,
+    private static final float WIDGET_GAP_DP = 8f, ADAPTIVE_WIDGET_GAP_DP = 12f, ANALOG_WIDGET_GAP_DP = 5f,
             PUSH_TOLERANCE_DP = 4f, PUSH_MAX_TOP = 0.8f, PUSH_MAX_BOTTOM = 0.92f;
-    static volatile boolean dateHidden, dateFont;
+    static volatile boolean dateHidden, dateFont, lockIconHidden;
     static volatile int digitalScale = DEFAULT_DIGITAL_SCALE;
     private static boolean lastAnalogMode;
 
     private static final Set<Object> COMPONENTS = weakSet();
-    private static final Set<View> AOD_ROOTS = weakSet(), LISTENING = weakSet(), HIDDEN = weakSet();
+    private static final Set<View> AOD_ROOTS = weakSet(), LISTENING = weakSet(), HIDDEN = weakSet(),
+            LOCK_ICON_VIEWS = weakSet(), LOCK_ICON_HIDDEN = weakSet(),
+            BIG_CLOCK_HIDDEN = weakSet(), FORCED_DOF_VIEWS = weakSet(), BIG_CLOCK_NON_OVERLAPPING = weakSet(),
+            AOD_FADE_SCHEDULED = weakSet();
+    private static final Set<Object> DOF_FRONT_READY = weakSet();
+    private static final Map<Object, Float> DOF_AOD_BG_ALPHA = new WeakHashMap<>();
+    private static final Map<TextView, Float> FORCED_DIGITAL_DOF_ALPHA = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> AOD_BG_TOP_CACHE = new WeakHashMap<>();
     private static final Map<View, Watcher> WATCHERS = new WeakHashMap<>();
     private static final Map<TextView, FontState> FONTS = new WeakHashMap<>();
     private static final Map<TextView, SizeState> CLOCK_SIZES = new WeakHashMap<>();
+    private static final Map<TextView, float[]> BIG_CLOCK_SHIFT = new WeakHashMap<>();
+    private static final Map<View, float[]> BIG_CLOCK_WIDGET_SHIFT = new WeakHashMap<>();
+    private static final Map<View, float[]> DIGITAL_WIDGET_SHIFT = new WeakHashMap<>();
+    private static final Map<View, float[]> BIG_CLOCK_TIMEVIEW_TRANSFORM = new WeakHashMap<>();
+    private static final Map<ViewGroup, boolean[]> BIG_CLOCK_CLIP = new WeakHashMap<>();
+    private static final Map<View, int[]> BIG_CLOCK_MARGINS = new WeakHashMap<>();
+    private static final Map<View, ViewGroup.LayoutParams> BIG_CLOCK_TIMEVIEW_LP = new WeakHashMap<>();
+    private static final Map<View, int[]> BIG_CLOCK_CONTAINER = new WeakHashMap<>();
     private static final Map<View, int[]> PUSHED = new WeakHashMap<>();
+    private static final Map<View, int[]> CLOCK_GAP_PUSHED = new WeakHashMap<>();
     // Field objects refer back to their declaring class; weak keys alone would still retain the class loader.
     private static final Map<Class<?>, WeakReference<Fields>> FIELDS = new WeakHashMap<>();
     private static final Map<Resources, Map<Integer, String>> NAMES = new WeakHashMap<>();
+    private static final Map<Resources, Map<Integer, String>> ENTRY_NAMES = new WeakHashMap<>();
     private static final AtomicBoolean POSTED = new AtomicBoolean();
+    private static final RectF AOD_ANIM_BOX = new RectF();
     private static boolean applying;
 
     private static final Runnable APPLY = () -> {
@@ -87,16 +110,31 @@ final class ClockLayout {
         return Math.max(MIN_DIGITAL_SCALE, Math.min(MAX_DIGITAL_SCALE, percent));
     }
 
+    static void update(boolean hideDate, boolean clockFontOnDate) {
+        update(hideDate, clockFontOnDate, DEFAULT_DIGITAL_SCALE, lockIconHidden);
+    }
+
     static void update(boolean hideDate, boolean clockFontOnDate, int scalePercent) {
+        update(hideDate, clockFontOnDate, scalePercent, lockIconHidden);
+    }
+
+    static void update(boolean hideDate, boolean clockFontOnDate, int scalePercent, boolean hideLockIcon) {
         if (!onMain()) {
-            main().post(() -> update(hideDate, clockFontOnDate, scalePercent));
+            main().post(() -> update(hideDate, clockFontOnDate, scalePercent, hideLockIcon));
             return;
         }
         int clamped = clampScale(scalePercent);
-        if (hideDate == dateHidden && clockFontOnDate == dateFont && clamped == digitalScale) return;
+        boolean dateHideChanged = hideDate != dateHidden;
+        boolean dateFontChanged = clockFontOnDate != dateFont;
+        boolean lockIconChanged = hideLockIcon != lockIconHidden;
+        if (!dateHideChanged && !dateFontChanged && !lockIconChanged && clamped == digitalScale) return;
         dateHidden = hideDate;
         dateFont = clockFontOnDate;
+        lockIconHidden = hideLockIcon;
         digitalScale = clamped;
+        if ((dateHideChanged || dateFontChanged) && (HyperBigClock.enabled || CompactClock.enabled)) {
+            AnalogClock.reapplyAll();
+        }
         applyAll();
     }
 
@@ -107,7 +145,19 @@ final class ClockLayout {
             return;
         }
         COMPONENTS.add(component);
-        if (dateHidden || dateFont) schedule();
+        AdaptiveClock.inspectComponent(component);
+        if (dateHidden || dateFont || lockIconHidden || AnalogClock.analog || HyperBigClock.enabled || CompactClock.enabled
+                || HyperBigClock.frontHour || HyperBigClock.frontMinute
+                || digitalScale != DEFAULT_DIGITAL_SCALE || AdaptiveClock.isActive()) {
+            schedule();
+        } else {
+            main().post(() -> {
+                try {
+                    RectF r = measureLiveClockRect();
+                    if (r != null && !r.isEmpty()) DepthEffectHook.recordLiveClockBounds(r);
+                } catch (Throwable ignored) { }
+            });
+        }
     }
 
     static void aodRoot(View root) {
@@ -117,7 +167,7 @@ final class ClockLayout {
             return;
         }
         AOD_ROOTS.add(root);
-        if (dateHidden || dateFont) schedule();
+        if (dateHidden || dateFont || HyperBigClock.enabled || CompactClock.enabled) schedule();
     }
 
     static void schedule() {
@@ -137,13 +187,26 @@ final class ClockLayout {
         if (POSTED.getAndSet(false)) main().removeCallbacks(APPLY);
         applying = true;
         try {
-            boolean scaleActive = !AnalogClock.analog && digitalScale != DEFAULT_DIGITAL_SCALE;
-            boolean widgetAdapt = AnalogClock.analog || digitalScale != DEFAULT_DIGITAL_SCALE;
-            if (!dateHidden && !dateFont && !widgetAdapt) {
+            boolean customLayout = AnalogClock.analog || HyperBigClock.enabled || CompactClock.enabled;
+            boolean hideStockDate = dateHidden || HyperBigClock.enabled || CompactClock.enabled;
+            boolean scaleActive = !customLayout && digitalScale != DEFAULT_DIGITAL_SCALE;
+            boolean adaptiveActive = !customLayout && AdaptiveClock.isActive();
+            boolean widgetAdapt = customLayout || scaleActive || adaptiveActive;
+            boolean frontActive = !AnalogClock.analog && !CompactClock.enabled
+                    && (HyperBigClock.frontHour || HyperBigClock.frontMinute);
+            if (!hideStockDate && !dateFont && !lockIconHidden && !widgetAdapt && !frontActive) {
                 restoreUnused(Collections.emptySet(), Collections.emptySet(), Collections.emptySet());
+                releaseLockIconHidden();
+                releaseBigClock();
+                releaseCutoutFrontLayers(false);
                 releaseAllPushed();
+                releaseAllClockGapPushed();
                 clear();
                 return;
+            }
+            if (!lockIconHidden) releaseLockIconHidden();
+            if (!HyperBigClock.enabled && !CompactClock.enabled) {
+                releaseBigClock();
             }
             Map<View, Frame> frames = new IdentityHashMap<>();
             for (Object c : new ArrayList<>(COMPONENTS)) {
@@ -161,6 +224,7 @@ final class ClockLayout {
                         Object v = field.get(c);
                         if (v instanceof View) dates.add((View) v);
                     }
+                    AdaptiveClock.bindComponentClocks(c, clocks);
                     layout(clocks, primary, dates, null, frames);
                 } catch (Throwable t) {
                     HookEntry.log("date component", t);
@@ -182,7 +246,7 @@ final class ClockLayout {
             for (Frame frame : frames.values()) {
                 for (Binding b : frame.dates) {
                     View date = b.date.get();
-                    if (dateHidden && date != null) hidden.add(date);
+                    if (hideStockDate && date != null) hidden.add(date);
                     TextView clock = b.clock.get();
                     if (dateFont && clock != null && clock.getTypeface() != null) {
                         for (WeakReference<TextView> ref : b.texts) {
@@ -191,15 +255,15 @@ final class ClockLayout {
                         }
                     }
                 }
-                if (scaleActive) {
-                    for (WeakReference<TextView> ref : frame.clocks) {
-                        TextView clock = ref.get();
-                        if (clock != null) scaledClocks.add(clock);
+                for (WeakReference<TextView> ref : frame.clocks) {
+                    TextView clock = ref.get();
+                    if (clock != null && (scaleActive || (!customLayout && AdaptiveClock.isAdaptiveClockView(clock)))) {
+                        scaledClocks.add(clock);
                     }
                 }
             }
             restoreUnused(hidden, fonts, scaledClocks);
-            if (!AnalogClock.analog && digitalScale == DEFAULT_DIGITAL_SCALE) releaseAllPushed();
+            if (!widgetAdapt) releaseAllPushed();
             for (View root : new ArrayList<>(WATCHERS.keySet())) {
                 if (!frames.containsKey(root) || !root.isAttachedToWindow()) {
                     Watcher old = WATCHERS.remove(root);
@@ -453,25 +517,26 @@ final class ClockLayout {
     }
 
     private static void enforce(Frame frame) {
+        boolean hideStockDate = dateHidden || HyperBigClock.enabled || CompactClock.enabled;
         for (Binding b : frame.dates) {
             try {
                 View date = b.date.get();
                 if (date == null || !date.isAttachedToWindow()) continue;
-                if (dateHidden && date.getVisibility() == View.VISIBLE) {
+                if (hideStockDate && date.getVisibility() == View.VISIBLE) {
                     HIDDEN.add(date);
                     date.setVisibility(View.INVISIBLE);
                 }
                 TextView clock = b.clock.get();
                 if (!dateFont || clock == null || !clock.isAttachedToWindow()) continue;
                 Typeface want = clock.getTypeface();
-                String axes = clock.getFontVariationSettings();
+                String axes = AdaptiveClock.stripHegt(clock.getFontVariationSettings());
                 for (WeakReference<TextView> ref : b.texts) {
                     TextView text = ref.get();
                     if (text != null) font(text, clock, want, axes);
                 }
             } catch (Throwable t) { HookEntry.log("date binding", t); }
         }
-        boolean analogNow = AnalogClock.analog;
+        boolean analogNow = AnalogClock.analog || HyperBigClock.enabled || CompactClock.enabled;
         if (analogNow != lastAnalogMode) {
             lastAnalogMode = analogNow;
             releaseAllPushed();
@@ -482,30 +547,589 @@ final class ClockLayout {
                 if (clock != null) restoreClockSize(clock);
             }
         }
+        View root = frame.root.get();
+        boolean isAod = AOD_ROOTS.contains(root) || AdaptiveClock.isInAodMode(root != null ? root.getRootView() : null);
         if (analogNow) {
+            releaseAllClockGapPushed();
             for (WeakReference<TextView> ref : frame.clocks) {
                 TextView clock = ref.get();
                 if (clock != null && clock.isAttachedToWindow()) {
                     try { restoreClockSize(clock); } catch (Throwable t) { HookEntry.log("restore clock size", t); }
+                    try { AdaptiveClock.restore(clock); } catch (Throwable t) { HookEntry.log("restore adaptive clock", t); }
                 }
             }
-            try { updateAnalogWidgetPush(frame); } catch (Throwable t) { HookEntry.log("analog widget push", t); }
+            if (HyperBigClock.enabled || CompactClock.enabled) {
+                try {
+                    if (isAod) holdFullscreenWidgetPositions(root);
+                    applyBigClockFullscreen(frame, isAod);
+                } catch (Throwable t) { HookEntry.log("big clock layout", t); }
+            } else {
+                releaseBigClock();
+                if (!isAod) {
+                    try { updateAnalogWidgetPush(frame); } catch (Throwable t) { HookEntry.log("analog widget push", t); }
+                }
+            }
         } else {
+            releaseBigClock();
             boolean scaleActive = digitalScale != DEFAULT_DIGITAL_SCALE;
+            boolean anyEnlarged = false;
             for (WeakReference<TextView> ref : frame.clocks) {
                 TextView clock = ref.get();
                 if (clock == null || !clock.isAttachedToWindow()) continue;
                 try {
-                    if (scaleActive) scaleClock(clock);
-                    else restoreClockSize(clock);
+                    float eff = effectiveScaleFor(clock);
+                    if (Math.abs(eff - 1f) > 0.005f) {
+                        scaleClock(clock, eff);
+                        if (eff > 1.005f) anyEnlarged = true;
+                    } else {
+                        restoreClockSize(clock);
+                    }
                 } catch (Throwable t) { HookEntry.log("digital clock scale", t); }
             }
-            if (scaleActive) {
-                try { updateDigitalWidgetPush(frame); } catch (Throwable t) { HookEntry.log("digital widget push", t); }
+            if (anyEnlarged) {
+                try { updateVerticalClockGap(frame); } catch (Throwable t) { HookEntry.log("vertical clock gap", t); }
             } else {
+                releaseAllClockGapPushed();
+            }
+            if (AOD_ROOTS.contains(root)) {
+                for (WeakReference<TextView> ref : frame.clocks) {
+                    TextView clock = ref.get();
+                    if (clock != null) AdaptiveClock.restore(clock);
+                }
+            } else {
+                try { AdaptiveClock.update(root, frame.clocks); } catch (Throwable t) { HookEntry.log("adaptive clock", t); }
+            }
+            if (AOD_ROOTS.contains(root) || (!scaleActive && !AdaptiveClock.isActive())) {
                 releaseFramePushed(frame);
+            } else if (isAod) {
+                holdDigitalWidgetPositions(root);
+            } else {
+                try { updateDigitalWidgetPush(frame); } catch (Throwable t) { HookEntry.log("digital widget push", t); }
             }
         }
+        boolean aodAnim = HyperBigClock.enabled && HyperBigClock.isAodAnimating();
+        if (lockIconHidden && root != null && root.isAttachedToWindow() && !AOD_ROOTS.contains(root)) {
+            try {
+                if (!aodAnim || LOCK_ICON_VIEWS.isEmpty()) hideLockIcons(root, 0);
+                else enforceLockIconsHidden();
+            } catch (Throwable t) { HookEntry.log("hide lock icon", t); }
+        } else if (!lockIconHidden && (!LOCK_ICON_HIDDEN.isEmpty() || !LOCK_ICON_VIEWS.isEmpty())) {
+            releaseLockIconHidden();
+        }
+        try {
+            applyCutoutFrontLayers(frame, isAod);
+        } catch (Throwable t) {
+            HookEntry.log("cutout front layer", t);
+        }
+        if (!isAod && !aodAnim && root != null && root.isAttachedToWindow()) {
+            try { reportLiveClockBounds(frame); } catch (Throwable t) { HookEntry.log("dof clock bounds", t); }
+        }
+    }
+
+    /** True when {@code component} has a live, visible front-of-cutout DOF layer active on the lock screen. */
+    static boolean isDofFrontLayerReady(Object component) {
+        return component != null && DOF_FRONT_READY.contains(component);
+    }
+
+    /**
+     * Prevents {@code TimeComponent.unloadDof()} from tearing down {@code timeViewDof} while
+     * "Hours/Minutes in front" is enabled on a live clock (e.g. live video depth wallpapers where
+     * OriginOS's static reverse-support flow is inactive).
+     */
+    static boolean shouldKeepDofLoaded(Object component) {
+        if (component == null) return false;
+        boolean frontActive = !AnalogClock.analog && !CompactClock.enabled
+                && (HyperBigClock.frontHour || HyperBigClock.frontMinute);
+        if (!frontActive) return false;
+        View hour = AnalogClock.primaryView(component, false);
+        View containerDof = viewField(component, "containerDof", View.class);
+        return hour != null && hour.isAttachedToWindow()
+                && containerDof != null && containerDof.isAttachedToWindow();
+    }
+
+    private static java.lang.reflect.Method findNoArgMethod(Class<?> cls, String name) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = c.getDeclaredMethod(name);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) { }
+        }
+        return null;
+    }
+
+    /**
+     * Loads {@code TimeComponent.loadDof()} on demand when SystemUIPlugin skipped it (such as with
+     * live video depth wallpapers) so {@code hourViewDof} renders above {@code video_wallpaper_deep_of_field_container}.
+     */
+    private static boolean ensureDofLoaded(Object component, TextView hour, TextView minute) {
+        if (component == null || hour == null || !hour.isAttachedToWindow()) return false;
+        View containerDof = viewField(component, "containerDof", View.class);
+        if (containerDof == null || !containerDof.isAttachedToWindow()) return false;
+        try {
+            java.lang.reflect.Method m = findNoArgMethod(component.getClass(), "loadDof");
+            if (m == null) return false;
+            m.invoke(component);
+        } catch (Throwable t) {
+            HookEntry.log("ensureDofLoaded loadDof", t);
+            return false;
+        }
+        TextView hourDof = AnalogClock.primaryView(component, true);
+        if (hourDof == null || !hourDof.isAttachedToWindow()) return false;
+        View timeView = viewField(component, "timeView", View.class);
+        View timeViewDof = viewField(component, "timeViewDof", View.class);
+        if (timeView != null && timeViewDof != null && timeView.getWidth() > 0 && timeView.getHeight() > 0) {
+            ViewGroup.LayoutParams srcLp = timeView.getLayoutParams();
+            ViewGroup.LayoutParams dstLp = timeViewDof.getLayoutParams();
+            if (srcLp != null && dstLp != null && (dstLp.width != srcLp.width || dstLp.height != srcLp.height)) {
+                dstLp.width = srcLp.width;
+                dstLp.height = srcLp.height;
+                timeViewDof.setLayoutParams(dstLp);
+            }
+            timeViewDof.setX(timeView.getX());
+            timeViewDof.setY(timeView.getY());
+        }
+        try {
+            hourDof.setTypeface(hour.getTypeface());
+            hourDof.setTextSize(TypedValue.COMPLEX_UNIT_PX, hour.getTextSize());
+            hourDof.setTextColor(hour.getCurrentTextColor());
+            CharSequence ht = hour.getText();
+            if (ht != null && ht.length() > 0) hourDof.setText(ht);
+            TextView minuteDof = AnalogClock.minuteView(component, true);
+            if (minute != null && minuteDof != null) {
+                minuteDof.setTypeface(minute.getTypeface());
+                minuteDof.setTextSize(TypedValue.COMPLEX_UNIT_PX, minute.getTextSize());
+                minuteDof.setTextColor(minute.getCurrentTextColor());
+                CharSequence mt = minute.getText();
+                if (mt != null && mt.length() > 0) minuteDof.setText(mt);
+            }
+        } catch (Throwable ignored) { }
+        // Register the newly inflated hourViewDof / minuteViewDof in AnalogClock.TRACKED
+        // so BigClockSpan(dofLayer=true) is attached and invalidated, then schedule a full
+        // layout pass so applyBigClockFullscreen sizes and positions hourViewDof like hourView.
+        AnalogClock.attach(component);
+        if (HyperBigClock.enabled) {
+            AnalogClock.render(component);
+        }
+        schedule();
+        return true;
+    }
+
+    /**
+     * In OriginOS's {@code vivo_keyguard_os5.xml}, {@code live_template_wallpaper_deep_of_field_container}
+     * (which hosts {@code LiveWallpaperDOFView} for live photos and live wallpapers) sits as a sibling
+     * AFTER {@code main_content}, so it paints on top of {@code time_container_deep}. Moving it into
+     * {@code main_content} right beside {@code template_wallpaper_deep_of_field_container} and
+     * {@code video_wallpaper_deep_of_field_container} — above {@code time_container} and below
+     * {@code aod_root_view_bg_top} / {@code time_container_deep} — keeps the cutout over the base clock
+     * while letting {@code hourViewDof} / {@code minuteViewDof} draw in front of the cutout.
+     */
+    private static void ensureLiveDofBelowFrontClock(View containerDof) {
+        if (containerDof == null) return;
+        ViewParent mainParent = containerDof.getParent();
+        if (!(mainParent instanceof ViewGroup)) return;
+        ViewGroup mainContent = (ViewGroup) mainParent;
+        ViewParent hostParent = mainContent.getParent();
+        if (!(hostParent instanceof ViewGroup)) return;
+        ViewGroup host = (ViewGroup) hostParent;
+
+        int dofIndex = mainContent.indexOfChild(containerDof);
+        if (dofIndex < 0) return;
+
+        View liveDofContainer = null;
+        for (int i = 0; i < host.getChildCount(); i++) {
+            View child = host.getChildAt(i);
+            if ("live_template_wallpaper_deep_of_field_container".equals(vivoId(child))) {
+                liveDofContainer = child;
+                break;
+            }
+        }
+        if (liveDofContainer == null) return;
+
+        int insertIndex = dofIndex;
+        for (int i = 0; i < dofIndex; i++) {
+            String name = vivoId(mainContent.getChildAt(i));
+            if ("video_wallpaper_deep_of_field_container".equals(name)
+                    || "template_wallpaper_deep_of_field_container".equals(name)) {
+                insertIndex = i + 1;
+            }
+        }
+        ViewGroup.LayoutParams lp = mainContent instanceof android.widget.RelativeLayout
+                ? new android.widget.RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                : new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        host.removeView(liveDofContainer);
+        mainContent.addView(liveDofContainer, Math.min(insertIndex, mainContent.getChildCount()), lp);
+    }
+
+    /** Current opacity (0..1) of {@code aod_root_view_bg_top} during a wake-from-AOD cross-fade. */
+    static float dofAodBgAlpha(Object component) {
+        if (component == null) return 0f;
+        Float v = DOF_AOD_BG_ALPHA.get(component);
+        return v != null ? v : 0f;
+    }
+
+    private static final class CutoutHideSpan extends ForegroundColorSpan {
+        final int color;
+
+        CutoutHideSpan(int color) {
+            super(color);
+            this.color = color;
+        }
+    }
+
+    private static void applyCutoutFrontLayers(Frame frame, boolean isAod) {
+        View frameRoot = frame.root.get();
+        float bgAlpha = aodBlackBgAlpha(frameRoot);
+        boolean effectiveAod = isAod;
+        // Guard against stale AdaptiveClock.inAod after waking from deep sleep (OFF -> ON)
+        // when KeyguardAodRepoImpl has not emitted a new transition state yet. Skip during the
+        // first 1.5s after entering AOD so the screen-off animation is never cancelled while the
+        // display is still STATE_ON and aod_root_view_bg_top is still ramping up from 0.
+        if (effectiveAod && bgAlpha <= 0.02f
+                && android.os.SystemClock.uptimeMillis() - AdaptiveClock.lastAodEnterMs > 1500L
+                && isScreenAwakeAndInteractive(frameRoot)) {
+            effectiveAod = false;
+            AdaptiveClock.inAod = false;
+            HyperBigClockHook.onAodChanged(false);
+        }
+        boolean frontActive = !AnalogClock.analog && !CompactClock.enabled
+                && (HyperBigClock.frontHour || HyperBigClock.frontMinute);
+        if (!frontActive || effectiveAod) {
+            boolean wasReady = !DOF_FRONT_READY.isEmpty();
+            releaseCutoutFrontLayers(effectiveAod);
+            if (wasReady) {
+                AnalogClock.invalidateTrackedClocks();
+            }
+            return;
+        }
+        if (frameRoot == null || !frameRoot.isAttachedToWindow() || AOD_ROOTS.contains(frameRoot)) {
+            return;
+        }
+        for (Object c : new ArrayList<>(COMPONENTS)) {
+            try {
+                TextView hour = AnalogClock.primaryView(c, false);
+                TextView hourDof = AnalogClock.primaryView(c, true);
+                TextView minute = AnalogClock.minuteView(c, false);
+                TextView minuteDof = AnalogClock.minuteView(c, true);
+                if (hour != null && hour.isAttachedToWindow() && (hourDof == null || !hourDof.isAttachedToWindow())) {
+                    if (ensureDofLoaded(c, hour, minute)) {
+                        hourDof = AnalogClock.primaryView(c, true);
+                        minuteDof = AnalogClock.minuteView(c, true);
+                    }
+                }
+                if (hour == null || hourDof == null || !hour.isAttachedToWindow() || !hourDof.isAttachedToWindow()) {
+                    DOF_AOD_BG_ALPHA.remove(c);
+                    if (DOF_FRONT_READY.remove(c)) {
+                        if (hour != null) hour.invalidate();
+                        if (hourDof != null) hourDof.invalidate();
+                    }
+                    continue;
+                }
+                if (hourDof.getRootView() != frameRoot) continue;
+                View timeViewDof = findNamedAncestor(hourDof, "time_view");
+                if (timeViewDof == null) {
+                    timeViewDof = viewField(c, "timeViewDof", View.class);
+                }
+                if (timeViewDof == null) {
+                    DOF_AOD_BG_ALPHA.remove(c);
+                    if (DOF_FRONT_READY.remove(c)) {
+                        hour.invalidate();
+                        hourDof.invalidate();
+                    }
+                    continue;
+                }
+                // Keep the DOF clock layer visible immediately from frame 0 of wake so S1StateAnimator
+                // never fades timeViewDof down to 0 and delays the cutout front layer after waking.
+                View containerDof = findNamedAncestor(timeViewDof, "time_container_deep");
+                if (containerDof == null) {
+                    containerDof = viewField(c, "containerDof", View.class);
+                }
+                if (containerDof != null) {
+                    ensureLiveDofBelowFrontClock(containerDof);
+                    if (containerDof.getVisibility() != View.VISIBLE) containerDof.setVisibility(View.VISIBLE);
+                    if (containerDof.getAlpha() < 0.99f) containerDof.setAlpha(1f);
+                }
+                if (timeViewDof.getVisibility() != View.VISIBLE) timeViewDof.setVisibility(View.VISIBLE);
+                if (timeViewDof.getAlpha() < 0.99f) timeViewDof.setAlpha(1f);
+                FORCED_DOF_VIEWS.add(timeViewDof);
+
+                View dateGroupDof = viewField(c, "dateGroupDof", View.class);
+                if (dateGroupDof != null && dateGroupDof.getAlpha() > 0f) {
+                    dateGroupDof.setAlpha(0f);
+                }
+
+                // Sync lock-screen digit color & shadow once the AOD black fade is nearly done;
+                // during AOD transitions or masked single-view cutout, keep DOF shadow clear so
+                // shadows never double up, flash, or ghost behind transparent masked digits.
+                boolean maskActive = !HyperBigClock.enabled && (minute == null || minuteDof == null)
+                        && (!HyperBigClock.frontHour || !HyperBigClock.frontMinute);
+                if (bgAlpha <= 0.05f) {
+                    int hourColor = hour.getCurrentTextColor();
+                    if (hourDof.getCurrentTextColor() != hourColor) hourDof.setTextColor(hourColor);
+                    if (HyperBigClock.enabled || maskActive) {
+                        clearViewShadow(hourDof);
+                    } else {
+                        syncViewShadow(hour, hourDof);
+                    }
+                    if (minute != null && minuteDof != null) {
+                        int minColor = minute.getCurrentTextColor();
+                        if (minuteDof.getCurrentTextColor() != minColor) minuteDof.setTextColor(minColor);
+                        if (HyperBigClock.enabled) clearViewShadow(minuteDof);
+                        else syncViewShadow(minute, minuteDof);
+                    }
+                } else {
+                    clearViewShadow(hourDof);
+                    if (minuteDof != null) clearViewShadow(minuteDof);
+                }
+
+                float prevBg = dofAodBgAlpha(c);
+                DOF_AOD_BG_ALPHA.put(c, bgAlpha);
+                boolean newlyReady = DOF_FRONT_READY.add(c);
+
+                if (HyperBigClock.enabled) {
+                    if (hourDof.getVisibility() != hour.getVisibility()) hourDof.setVisibility(hour.getVisibility());
+                    float ha = hour.getAlpha();
+                    if (Math.abs(hourDof.getAlpha() - ha) > 0.005f) hourDof.setAlpha(ha);
+                    clearCutoutHideSpans(hourDof);
+                    if (newlyReady || Math.abs(bgAlpha - prevBg) > 0.005f) {
+                        hour.invalidate();
+                        hourDof.invalidate();
+                    }
+                } else if (minute != null && minuteDof != null) {
+                    // Split stacked digital style (e.g. S3 / S8): selected row stays 100% in front
+                    // immediately; excluded row cross-fades out smoothly with aod_root_view_bg_top.
+                    clearCutoutHideSpans(hourDof);
+                    clearCutoutHideSpans(minuteDof);
+                    setDigitalDofAlpha(hourDof, HyperBigClock.frontHour ? hour.getAlpha() : hour.getAlpha() * bgAlpha);
+                    setDigitalDofAlpha(minuteDof, HyperBigClock.frontMinute ? minute.getAlpha() : minute.getAlpha() * bgAlpha);
+                } else {
+                    // Single-view digital style (e.g. S1 / S2): mask excluded half smoothly with bgAlpha.
+                    float ha = hour.getAlpha();
+                    if (Math.abs(hourDof.getAlpha() - ha) > 0.005f) hourDof.setAlpha(ha);
+                    applyDigitalPartMask(hourDof, HyperBigClock.frontHour, HyperBigClock.frontMinute, bgAlpha);
+                }
+
+                // Track aod_root_view_bg_top every VSYNC until it settles at 0 so RenderThread
+                // alpha animations never stop before we finish clearing the wake cross-fade.
+                if (bgAlpha > 0.005f) {
+                    scheduleAodFadeTick(hourDof);
+                }
+            } catch (Throwable t) {
+                HookEntry.log("cutout front component", t);
+            }
+        }
+    }
+
+    private static void scheduleAodFadeTick(View anchor) {
+        if (anchor == null || !anchor.isAttachedToWindow()) return;
+        if (!AOD_FADE_SCHEDULED.add(anchor)) return;
+        anchor.postOnAnimation(() -> {
+            AOD_FADE_SCHEDULED.remove(anchor);
+            if (!anchor.isAttachedToWindow()) return;
+            applyAll();
+            anchor.invalidate();
+        });
+    }
+
+    private static void releaseCutoutFrontLayers(boolean isAod) {
+        if (!DOF_FRONT_READY.isEmpty()) {
+            DOF_FRONT_READY.clear();
+        }
+        DOF_AOD_BG_ALPHA.clear();
+        if (!FORCED_DIGITAL_DOF_ALPHA.isEmpty()) {
+            for (Map.Entry<TextView, Float> e : new ArrayList<>(FORCED_DIGITAL_DOF_ALPHA.entrySet())) {
+                TextView tv = e.getKey();
+                if (tv != null) {
+                    try { tv.setAlpha(e.getValue() != null ? e.getValue() : 1f); } catch (Throwable ignored) { }
+                }
+            }
+            FORCED_DIGITAL_DOF_ALPHA.clear();
+        }
+        for (Object c : new ArrayList<>(COMPONENTS)) {
+            try {
+                TextView hourDof = AnalogClock.primaryView(c, true);
+                if (hourDof != null) clearCutoutHideSpans(hourDof);
+                TextView minDof = AnalogClock.minuteView(c, true);
+                if (minDof != null) clearCutoutHideSpans(minDof);
+            } catch (Throwable ignored) { }
+        }
+        if (!FORCED_DOF_VIEWS.isEmpty()) {
+            for (View v : new ArrayList<>(FORCED_DOF_VIEWS)) {
+                // Only hide timeViewDof back to 0f on Lock Screen; never zero it when entering AOD!
+                if (!isAod && v != null) {
+                    try { v.setAlpha(0f); } catch (Throwable ignored) { }
+                }
+            }
+            FORCED_DOF_VIEWS.clear();
+        }
+    }
+
+    private static void syncViewShadow(TextView src, TextView dst) {
+        if (src == null || dst == null) return;
+        float r = src.getShadowRadius(), dx = src.getShadowDx(), dy = src.getShadowDy();
+        int col = src.getShadowColor();
+        if (Math.abs(dst.getShadowRadius() - r) > 0.01f
+                || Math.abs(dst.getShadowDx() - dx) > 0.01f
+                || Math.abs(dst.getShadowDy() - dy) > 0.01f
+                || dst.getShadowColor() != col) {
+            dst.setShadowLayer(r, dx, dy, col);
+        }
+    }
+
+    private static void clearViewShadow(TextView tv) {
+        if (tv == null) return;
+        if (tv.getShadowRadius() > 0f || tv.getShadowColor() != 0) {
+            tv.setShadowLayer(0f, 0f, 0f, 0);
+        }
+    }
+
+    private static void setDigitalDofAlpha(TextView tv, float target) {
+        if (!FORCED_DIGITAL_DOF_ALPHA.containsKey(tv)) {
+            FORCED_DIGITAL_DOF_ALPHA.put(tv, 1f);
+        }
+        if (Math.abs(tv.getAlpha() - target) > 0.005f) {
+            tv.setAlpha(target);
+        }
+    }
+
+    /** Masks the hidden half of a single-TextView digital clock ("12:34") on {@code hourViewDof}. */
+    static void applyDigitalPartMask(TextView tv, boolean showHours, boolean showMinutes) {
+        applyDigitalPartMask(tv, showHours, showMinutes, 0f);
+    }
+
+    static void applyDigitalPartMask(TextView tv, boolean showHours, boolean showMinutes, float excludedAlpha) {
+        if (tv == null) return;
+        CharSequence raw = tv.getText();
+        if (raw == null || raw.length() == 0) return;
+        if ((showHours && showMinutes) || excludedAlpha >= 0.99f) {
+            clearCutoutHideSpans(tv);
+            return;
+        }
+        String s = raw.toString();
+        int sepStart = -1, sepEnd = -1;
+        boolean seenDigit = false;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            boolean digit = Character.isDigit(ch);
+            if (digit) {
+                if (sepStart >= 0) {
+                    sepEnd = i;
+                    break;
+                }
+                seenDigit = true;
+            } else if (seenDigit && sepStart < 0) {
+                sepStart = i;
+            }
+        }
+        int hideStart, hideEnd;
+        if (sepStart >= 0 && sepEnd > sepStart) {
+            hideStart = showHours ? sepStart : 0;
+            hideEnd = showHours ? s.length() : sepEnd;
+        } else if (s.length() >= 4) {
+            int mid = s.length() / 2;
+            hideStart = showHours ? mid : 0;
+            hideEnd = showHours ? s.length() : mid;
+        } else {
+            return;
+        }
+        int maskColor;
+        if (excludedAlpha <= 0.01f) {
+            maskColor = Color.TRANSPARENT;
+        } else {
+            int base = tv.getCurrentTextColor();
+            int a = Math.max(0, Math.min(255, Math.round(Color.alpha(base) * excludedAlpha)));
+            maskColor = Color.argb(a, Color.red(base), Color.green(base), Color.blue(base));
+        }
+        if (raw instanceof Spannable) {
+            Spannable sp = (Spannable) raw;
+            CutoutHideSpan[] existing = sp.getSpans(0, sp.length(), CutoutHideSpan.class);
+            if (existing.length == 1 && sp.getSpanStart(existing[0]) == hideStart
+                    && sp.getSpanEnd(existing[0]) == hideEnd
+                    && existing[0].color == maskColor) {
+                return;
+            }
+            for (CutoutHideSpan old : existing) sp.removeSpan(old);
+            sp.setSpan(new CutoutHideSpan(maskColor), hideStart, hideEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            tv.invalidate();
+        } else {
+            SpannableString ss = new SpannableString(raw);
+            ss.setSpan(new CutoutHideSpan(maskColor), hideStart, hideEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            tv.setText(ss, TextView.BufferType.SPANNABLE);
+        }
+    }
+
+    private static void clearCutoutHideSpans(TextView tv) {
+        if (tv == null) return;
+        CharSequence raw = tv.getText();
+        if (!(raw instanceof Spannable)) return;
+        Spannable sp = (Spannable) raw;
+        CutoutHideSpan[] spans = sp.getSpans(0, sp.length(), CutoutHideSpan.class);
+        if (spans.length == 0) return;
+        for (CutoutHideSpan s : spans) sp.removeSpan(s);
+        tv.invalidate();
+    }
+
+    private static <T extends View> T viewField(Object o, String name, Class<T> type) {
+        if (o == null) return null;
+        Field f = PluginHooks.findField(o.getClass(), name);
+        if (f == null) return null;
+        try {
+            Object v = f.get(o);
+            return type.isInstance(v) ? type.cast(v) : null;
+        } catch (IllegalAccessException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static View findNamedAncestor(View v, String entry) {
+        for (View cur = parent(v); cur != null; cur = parent(cur)) {
+            if (entry.equals(entryName(cur))) return cur;
+        }
+        return null;
+    }
+
+    /**
+     * Returns the current alpha (0..1) of OriginOS's solid-black {@code aod_root_view_bg_top}
+     * layer stacked between {@code time_container} and {@code time_container_deep}.
+     */
+    static float aodBlackBgAlpha(View root) {
+        if (root == null || !root.isAttachedToWindow()) return 0f;
+        WeakReference<View> cachedRef = AOD_BG_TOP_CACHE.get(root);
+        View bg = cachedRef != null ? cachedRef.get() : null;
+        if (bg == null || !bg.isAttachedToWindow() || bg.getRootView() != root.getRootView()) {
+            bg = findNamedDescendant(root, "aod_root_view_bg_top", 0);
+            AOD_BG_TOP_CACHE.put(root, bg != null ? new WeakReference<>(bg) : null);
+        }
+        if (bg == null || !bg.isAttachedToWindow() || bg.getVisibility() != View.VISIBLE) return 0f;
+        return Math.max(0f, Math.min(1f, bg.getAlpha()));
+    }
+
+    private static boolean isScreenAwakeAndInteractive(View root) {
+        if (root == null) return false;
+        try {
+            android.view.Display d = root.getDisplay();
+            if (d == null || d.getState() != android.view.Display.STATE_ON) return false;
+            android.os.PowerManager pm = (android.os.PowerManager)
+                    root.getContext().getSystemService(android.content.Context.POWER_SERVICE);
+            return pm != null && pm.isInteractive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static View findNamedDescendant(View v, String entry, int depth) {
+        if (v == null || depth > 18) return null;
+        if (entry.equals(entryName(v))) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View hit = findNamedDescendant(g.getChildAt(i), entry, depth + 1);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
     }
 
     private static final class SizeState {
@@ -516,7 +1140,15 @@ final class ClockLayout {
         }
     }
 
-    private static void scaleClock(TextView clock) {
+    private static float effectiveScaleFor(TextView clock) {
+        float scale = digitalScale / 100f;
+        if (AdaptiveClock.isAdaptiveClockView(clock)) {
+            scale *= ADAPTIVE_BASE_SCALE;
+        }
+        return scale;
+    }
+
+    private static void scaleClock(TextView clock, float scale) {
         CharSequence raw = clock.getText();
         if (raw instanceof Spanned && ((Spanned) raw).getSpans(0, raw.length(), AnalogClock.OwnSpan.class).length > 0) return;
         float cur = clock.getTextSize();
@@ -528,7 +1160,7 @@ final class ClockLayout {
         } else if (Math.abs(cur - state.appliedPx) > 0.5f) {
             state.basePx = cur;
         }
-        float want = Math.max(1f, state.basePx * (digitalScale / 100f));
+        float want = Math.max(1f, state.basePx * scale);
         want = fitToWidth(clock, raw, cur, want);
         if (Math.abs(cur - want) > 0.5f) {
             clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, want);
@@ -599,22 +1231,268 @@ final class ClockLayout {
         }
     }
 
-    private static View keyguardHost(View anchor, View fallback) {
+    private static void updateVerticalClockGap(Frame frame) {
+        View root = frame.root.get();
+        if (root == null || !root.isAttachedToWindow() || frame.clocks.size() < 2) return;
+
+        List<TextView> visible = new ArrayList<>();
+        for (WeakReference<TextView> ref : frame.clocks) {
+            TextView tv = ref.get();
+            if (tv != null && tv.isAttachedToWindow() && tv.getVisibility() == View.VISIBLE
+                    && tv.getAlpha() > 0.01f && tv.getWidth() > 0) {
+                visible.add(tv);
+            }
+        }
+        if (visible.size() < 2) return;
+
+        RectF[] boxes = new RectF[visible.size()];
+        for (int i = 0; i < visible.size(); i++) {
+            RectF box = new RectF();
+            textInkBox(visible.get(i), box);
+            if (!mapToRootClockGap(root, visible.get(i), box, true)) return;
+            boxes[i] = box;
+        }
+
+        float upperBottom = Float.NEGATIVE_INFINITY;
+        float upperTop = Float.POSITIVE_INFINITY;
+        float upperTextSize = 0f;
+        for (int i = 0; i < visible.size(); i++) {
+            if (boxes[i].top < upperTop) {
+                upperTop = boxes[i].top;
+            }
+        }
+        // Any clock view starting near the top row belongs to the upper (hours) row
+        float density = root.getResources().getDisplayMetrics().density;
+        float topBandLimit = upperTop + 24f * density;
+        List<TextView> lowerClocks = new ArrayList<>();
+        float lowerStockTop = Float.POSITIVE_INFINITY;
+
+        for (int i = 0; i < visible.size(); i++) {
+            TextView tv = visible.get(i);
+            RectF b = boxes[i];
+            if (b.top <= topBandLimit) {
+                upperBottom = Math.max(upperBottom, b.bottom);
+                upperTextSize = Math.max(upperTextSize, tv.getTextSize());
+            } else if (b.top > upperTop + b.height() * 0.4f) {
+                lowerClocks.add(tv);
+                lowerStockTop = Math.min(lowerStockTop, b.top);
+            }
+        }
+
+        if (lowerClocks.isEmpty() || upperBottom <= 0f || lowerStockTop == Float.POSITIVE_INFINITY) {
+            releaseAllClockGapPushed();
+            return;
+        }
+
+        float desiredGap = Math.max(16f * density, upperTextSize * 0.16f);
+        float actualGap = lowerStockTop - upperBottom;
+        int shift = Math.max(0, Math.round(desiredGap - actualGap));
+        if (shift <= 1) {
+            releaseAllClockGapPushed();
+            return;
+        }
+
+        for (TextView lower : lowerClocks) {
+            if (!CLOCK_GAP_PUSHED.containsKey(lower) && lower.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                CLOCK_GAP_PUSHED.put(lower, new int[]{((ViewGroup.MarginLayoutParams) lower.getLayoutParams()).topMargin, 0});
+            }
+            pushBy(lower, CLOCK_GAP_PUSHED.get(lower), shift);
+        }
+    }
+
+    private static boolean mapToRootClockGap(View root, View v, RectF r, boolean stock) {
+        View cur = v;
+        while (cur != root) {
+            Matrix m = cur.getMatrix();
+            if (!m.isIdentity()) m.mapRect(r);
+            r.offset(cur.getLeft(), cur.getTop());
+            if (stock) {
+                int[] p = CLOCK_GAP_PUSHED.get(cur);
+                if (p != null && p[1] != 0) r.offset(0f, -p[1]);
+            }
+            ViewParent p = cur.getParent();
+            if (!(p instanceof View)) return false;
+            View pv = (View) p;
+            r.offset(-pv.getScrollX(), -pv.getScrollY());
+            cur = pv;
+        }
+        return true;
+    }
+
+    private static void releaseAllClockGapPushed() {
+        for (Map.Entry<View, int[]> e : new ArrayList<>(CLOCK_GAP_PUSHED.entrySet())) unpush(e.getKey(), e.getValue());
+        CLOCK_GAP_PUSHED.clear();
+    }
+
+    private static boolean isLockHost(View v) {
+        if (v == null) return false;
+        String name = v.getClass().getSimpleName();
+        return "KeyguardOsView".equals(name) || "KeyguardPreviewContainer".equals(name);
+    }
+
+    static View keyguardHost(View anchor, View fallback) {
         for (View v = anchor; v != null && v != fallback; v = parent(v)) {
-            if (v.getClass().getName().endsWith(".KeyguardOsView")) return v;
+            if (isLockHost(v)) return v;
         }
         return fallback;
     }
 
+    private static void reportLiveClockBounds(Frame frame) {
+        View root = frame.root.get();
+        if (root == null || !root.isAttachedToWindow() || AOD_ROOTS.contains(root)) return;
+        List<WeakReference<TextView>> sources = frame.primary.isEmpty() ? frame.clocks : frame.primary;
+        List<TextView> views = new ArrayList<>(sources.size());
+        for (WeakReference<TextView> ref : sources) {
+            TextView c = ref.get();
+            if (c != null) views.add(c);
+        }
+        RectF bounds = computeClockScreenBounds(views);
+        if (bounds != null && !bounds.isEmpty()) {
+            DepthEffectHook.recordLiveClockBounds(bounds);
+        }
+    }
+
+    /**
+     * Measures the exact live rendered clock font ink bounding box in full-screen display coordinates
+     * from any currently attached non-AOD clock component, or returns null if none is laid out yet.
+     */
+    static RectF measureLiveClockRect() {
+        if (!onMain()) return null;
+        for (Object c : new ArrayList<>(COMPONENTS)) {
+            try {
+                Fields f = fields(c.getClass());
+                List<TextView> primary = new ArrayList<>(), all = new ArrayList<>();
+                for (int i = 0; i < f.clocks.size(); i++) {
+                    Object v = f.clocks.get(i).get(c);
+                    if (!(v instanceof TextView) || all.contains(v)) continue;
+                    all.add((TextView) v);
+                    if (f.primary.get(i)) primary.add((TextView) v);
+                }
+                RectF r = computeClockScreenBounds(primary.isEmpty() ? all : primary);
+                if (r != null && !r.isEmpty()) return r;
+            } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
+    private static RectF computeClockScreenBounds(List<TextView> views) {
+        if (views == null || views.isEmpty()) return null;
+        TextView anchor = null;
+        for (TextView c : views) {
+            if (c != null && c.isAttachedToWindow() && c.getVisibility() == View.VISIBLE
+                    && c.getWidth() > 0 && c.getHeight() > 0 && !isAodView(c)) {
+                anchor = c;
+                break;
+            }
+        }
+        if (anchor == null) return null;
+        View root = anchor.getRootView();
+        if (root == null || AOD_ROOTS.contains(root) || AdaptiveClock.isInAodMode(root)) return null;
+        View host = keyguardHost(anchor, root);
+        if (host == null) return null;
+        int hostW = host.getWidth(), hostH = host.getHeight();
+        if (hostW <= 0 || hostH <= 0) return null;
+        // Require a portrait lock/editor container (avoid tiny thumbnail cards).
+        if (!isLockHost(host) && hostH < hostW * 1.2f) return null;
+
+        RectF union = null;
+        RectF tmp = new RectF();
+        for (TextView c : views) {
+            if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE
+                    || c.getWidth() <= 0 || c.getHeight() <= 0 || c.getAlpha() <= 0.01f) continue;
+            if (keyguardHost(c, root) != host) continue;
+            if (!clockInkBox(c, tmp)) continue;
+            if (!mapToRoot(host, c, tmp, false)) continue;
+            if (tmp.width() <= 0f || tmp.height() <= 0f) continue;
+            if (union == null) union = new RectF(tmp);
+            else union.union(tmp);
+        }
+        if (union == null || union.isEmpty()) return null;
+
+        android.util.DisplayMetrics dm = host.getResources().getDisplayMetrics();
+        float screenW = Math.min(dm.widthPixels, dm.heightPixels);
+        float screenH = Math.max(dm.widthPixels, dm.heightPixels);
+        if (screenW <= 0f || screenH <= 0f) return null;
+        float sx = screenW / hostW;
+        float sy = screenH / hostH;
+        RectF out = new RectF(
+                Math.max(0f, union.left * sx),
+                Math.max(0f, union.top * sy),
+                Math.min(screenW, union.right * sx),
+                Math.min(screenH, union.bottom * sy));
+        return out.width() > 1f && out.height() > 1f ? out : null;
+    }
+
+    /** Exact visible glyph/span ink bounds (both horizontal and vertical) in {@code view}'s local coordinates. */
+    static boolean clockInkBox(TextView view, RectF out) {
+        if (view == null || view.getWidth() <= 0 || view.getHeight() <= 0) return false;
+        CharSequence raw = view.getText();
+        if (raw == null || raw.length() == 0) return false;
+        HyperBigClockHook.BigClockSpan big = getBigClockSpan(view);
+        if (big != null) {
+            return bigClockSpanBox(view, big, out);
+        }
+        CompactClockHook.CompactClockSpan compact = getCompactClockSpan(view);
+        if (compact != null) {
+            return compactClockSpanBox(view, compact, out);
+        }
+        Layout layout = view.getLayout();
+        if (layout == null || layout.getLineCount() == 0) {
+            out.set(0f, 0f, view.getWidth(), view.getHeight());
+            return true;
+        }
+        int padTop = view.getExtendedPaddingTop();
+        int avail = view.getHeight() - padTop - view.getExtendedPaddingBottom();
+        int vg = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+        int vOff = vg == Gravity.BOTTOM ? avail - layout.getHeight()
+                : vg == Gravity.CENTER_VERTICAL ? (avail - layout.getHeight()) / 2 : 0;
+        float originY = padTop + Math.max(0, vOff) - view.getScrollY() - layout.getLineTop(0);
+        float originX = view.getCompoundPaddingLeft() - view.getScrollX();
+        if (raw instanceof Spanned) {
+            AnalogClock.DialSpan[] dials = ((Spanned) raw).getSpans(0, raw.length(), AnalogClock.DialSpan.class);
+            if (dials.length > 0) {
+                float baseline = originY + layout.getLineBaseline(0);
+                float left = originX + layout.getLineLeft(0);
+                out.set(left, baseline - dials[0].size, left + dials[0].size, baseline);
+                return out.width() > 0f && out.height() > 0f;
+            }
+        }
+        String s = raw.toString();
+        Rect ink = new Rect();
+        float left = Float.POSITIVE_INFINITY, top = Float.POSITIVE_INFINITY;
+        float right = Float.NEGATIVE_INFINITY, bottom = Float.NEGATIVE_INFINITY;
+        for (int line = 0; line < layout.getLineCount(); line++) {
+            int start = layout.getLineStart(line), end = Math.min(s.length(), layout.getLineEnd(line));
+            while (end > start && (s.charAt(end - 1) == '\n' || s.charAt(end - 1) == '\r')) end--;
+            if (end <= start) continue;
+            view.getPaint().getTextBounds(s, start, end, ink);
+            if (ink.isEmpty()) continue;
+            float baseline = originY + layout.getLineBaseline(line);
+            float lineLeft = originX + layout.getLineLeft(line);
+            float lineRight = originX + layout.getLineRight(line);
+            left = Math.min(left, lineLeft + Math.min(0, ink.left));
+            right = Math.max(right, Math.max(lineRight, lineLeft + ink.right));
+            top = Math.min(top, baseline + ink.top);
+            bottom = Math.max(bottom, baseline + ink.bottom);
+        }
+        if (right > left && bottom > top) {
+            bottom += AdaptiveClock.extraStretchBottomPx(view);
+            out.set(left, top, right, bottom);
+            return true;
+        }
+        out.set(0f, 0f, view.getWidth(), view.getHeight());
+        return true;
+    }
+
     private static void updateDigitalWidgetPush(Frame frame) {
-        updateWidgetPush(frame, false, WIDGET_GAP_DP);
+        updateWidgetPush(frame, false, false, AdaptiveClock.isActive() ? ADAPTIVE_WIDGET_GAP_DP : WIDGET_GAP_DP);
     }
 
     private static void updateAnalogWidgetPush(Frame frame) {
-        updateWidgetPush(frame, true, ANALOG_WIDGET_GAP_DP);
+        updateWidgetPush(frame, true, false, ANALOG_WIDGET_GAP_DP);
     }
 
-    private static void updateWidgetPush(Frame frame, boolean analogMode, float gapDp) {
+    private static void updateWidgetPush(Frame frame, boolean analogMode, boolean fullscreen, float gapDp) {
         View root = frame.root.get();
         if (root == null || !root.isAttachedToWindow()) return;
         List<WeakReference<TextView>> sources = frame.primary.isEmpty() ? frame.clocks : frame.primary;
@@ -627,29 +1505,25 @@ final class ClockLayout {
             }
         }
         if (firstPrimary == null || firstPrimary.isLayoutRequested()) return;
-        for (WeakReference<View> ref : frame.widgets) {
-            View w = ref.get();
-            if (w != null && w.isAttachedToWindow() && w.getVisibility() == View.VISIBLE && w.isLayoutRequested()) {
-                return;
-            }
-        }
         View host = keyguardHost(firstPrimary, root);
         RectF clockBounds = null;
         RectF tmp = new RectF();
         for (WeakReference<TextView> ref : sources) {
             TextView c = ref.get();
             if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE || c.getWidth() <= 0) continue;
-            CharSequence raw = c.getText();
-            boolean hasDial = raw instanceof Spanned
-                    && ((Spanned) raw).getSpans(0, raw.length(), AnalogClock.DialSpan.class).length > 0;
-            boolean hasOwn = raw instanceof Spanned
-                    && ((Spanned) raw).getSpans(0, raw.length(), AnalogClock.OwnSpan.class).length > 0;
-            if (analogMode) {
-                if (!hasDial) continue;
+            if (fullscreen) {
+                if (!fullscreenWidgetInkBox(c, tmp)) continue;
+            } else if (analogMode) {
+                CharSequence raw = c.getText();
+                if (!(raw instanceof Spanned)) continue;
+                Spanned spans = (Spanned) raw;
+                if (spans.getSpans(0, raw.length(), AnalogClock.DialSpan.class).length == 0
+                        && getBigClockSpan(c) == null) continue;
                 tmp.set(0f, 0f, c.getWidth(), c.getHeight());
             } else {
-                if (hasOwn) continue;
+                if (AnalogClock.hasOwn(c.getText())) continue;
                 textInkBox(c, tmp);
+                tmp.bottom += AdaptiveClock.extraStretchBottomPx(c);
             }
             if (!mapToRoot(host, c, tmp, false)) continue;
             if (clockBounds == null) clockBounds = new RectF(tmp);
@@ -657,9 +1531,8 @@ final class ClockLayout {
         }
         if (clockBounds == null || clockBounds.height() <= 0f) return;
         float density = host.getResources().getDisplayMetrics().density;
-        if (frame.widgetsDirty || frame.widgets.isEmpty()) {
+        if (!fullscreen && (frame.widgetsDirty || frame.widgets.isEmpty())) {
             if (host.isLayoutRequested()) return;
-            frame.widgetsDirty = false;
             Set<View> skip = identitySet(), holders = identitySet();
             for (WeakReference<TextView> ref : frame.clocks) {
                 TextView c = ref.get();
@@ -667,44 +1540,22 @@ final class ClockLayout {
                 skip.add(c);
                 for (ViewParent p = c.getParent(); p instanceof View; p = p.getParent()) holders.add((View) p);
             }
-            if (dateHidden) {
-                for (WeakReference<View> ref : frame.knownDates) {
-                    View d = ref.get();
-                    if (d == null) continue;
-                    skip.add(d);
-                    for (ViewParent p = d.getParent(); p instanceof View; p = p.getParent()) holders.add((View) p);
-                }
+            for (WeakReference<View> ref : frame.knownDates) {
+                View d = ref.get();
+                if (d == null) continue;
+                skip.add(d);
+                for (ViewParent p = d.getParent(); p instanceof View; p = p.getParent()) holders.add((View) p);
             }
             List<View> found = new ArrayList<>();
             findBelow(host, host, 0, clockBounds, skip, holders, found, density, tmp);
-            List<View> stale = new ArrayList<>();
-            for (WeakReference<View> ref : frame.widgets) {
-                View w = ref.get();
-                if (w != null && !found.contains(w)) stale.add(w);
-            }
-            for (View w : stale) unpush(w, PUSHED.remove(w));
-            for (java.util.Iterator<Map.Entry<View, int[]>> it = PUSHED.entrySet().iterator(); it.hasNext(); ) {
-                Map.Entry<View, int[]> e = it.next();
-                View w = e.getKey();
-                if (w != null && !found.contains(w) && isDescendant(host, w)) {
-                    unpush(w, e.getValue());
-                    it.remove();
-                }
-            }
-            frame.widgets.clear();
-            for (View w : found) {
-                frame.widgets.add(new WeakReference<>(w));
-                if (!PUSHED.containsKey(w) && w.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-                    PUSHED.put(w, new int[]{((ViewGroup.MarginLayoutParams) w.getLayoutParams()).topMargin, 0});
-                }
-            }
+            trackWidgets(frame, host, found);
         }
         if (frame.widgets.isEmpty()) return;
         float contentBottom = clockBounds.bottom;
-        if (!dateHidden) {
+        if (!dateHidden && !fullscreen) {
             for (WeakReference<View> ref : frame.knownDates) {
                 View d = ref.get();
-                if (d == null || !d.isAttachedToWindow() || d.getVisibility() != View.VISIBLE) continue;
+                if (d == null || !d.isAttachedToWindow() || d.getVisibility() != View.VISIBLE || d.getAlpha() <= 0.01f) continue;
                 if (d instanceof TextView) textInkBox((TextView) d, tmp);
                 else tmp.set(0f, 0f, d.getWidth(), d.getHeight());
                 if (mapToRoot(host, d, tmp, true) && tmp.bottom > clockBounds.top) {
@@ -713,34 +1564,117 @@ final class ClockLayout {
             }
         }
         float needed = Float.NEGATIVE_INFINITY, gap = gapDp * density;
+        float maxWidgetBottom = maxWidgetBottomInHost(host, gap);
+        RectF cellBounds = new RectF();
+        boolean anyMarginWidgets = false;
         for (WeakReference<View> ref : frame.widgets) {
             View w = ref.get();
-            if (w == null || !w.isAttachedToWindow() || w.getVisibility() != View.VISIBLE) continue;
-            tmp.set(0f, 0f, w.getWidth(), w.getHeight());
-            if (mapToRoot(host, w, tmp, true)) {
-                needed = Math.max(needed, contentBottom + gap - tmp.top);
+            if (w == null) continue;
+            if (!w.isAttachedToWindow() || w.getVisibility() != View.VISIBLE || w.getHeight() <= 0
+                    || w.isLayoutRequested()) {
+                continue;
+            }
+            if (fullscreen) {
+                tmp.setEmpty();
+                collectWidgetBounds(w, host, tmp, cellBounds);
+                if (tmp.isEmpty()) continue;
+                if (tmp.right > clockBounds.left && tmp.left < clockBounds.right
+                        && tmp.bottom > clockBounds.top) {
+                    float targetTop = Math.max(0f, Math.min(maxWidgetBottom - tmp.height(), contentBottom + gap));
+                    alignFullscreenWidget(w, host, tmp.top, targetTop);
+                } else {
+                    releaseFullscreenWidget(w);
+                }
+            } else if (isFullscreenWidget(w, entryName(w))) {
+                tmp.setEmpty();
+                collectWidgetBounds(w, host, tmp, cellBounds);
+                if (tmp.isEmpty()) continue;
+                if (tmp.right > clockBounds.left && tmp.left < clockBounds.right
+                        && tmp.bottom > clockBounds.top && contentBottom + gap > tmp.top) {
+                    float targetTop = Math.max(tmp.top, Math.min(maxWidgetBottom - tmp.height(), contentBottom + gap));
+                    if (targetTop > tmp.top + 0.5f) alignDigitalWidget(w, host, tmp.top, targetTop);
+                    else releaseDigitalWidget(w);
+                } else {
+                    releaseDigitalWidget(w);
+                }
+            } else {
+                anyMarginWidgets = true;
+                tmp.set(0f, 0f, w.getWidth(), w.getHeight());
+                if (mapToRoot(host, w, tmp, true)) needed = Math.max(needed, contentBottom + gap - tmp.top);
             }
         }
+        if (fullscreen || !anyMarginWidgets) return;
         if (needed == Float.NEGATIVE_INFINITY) return;
-        int shift = Math.round(needed);
+        int shift = Math.max(0, Math.round(needed));
         for (WeakReference<View> ref : frame.widgets) {
             View w = ref.get();
-            if (w != null) pushBy(w, PUSHED.get(w), shift);
+            if (w != null && !isFullscreenWidget(w, entryName(w))) pushBy(w, PUSHED.get(w), shift);
+        }
+    }
+
+    private static void trackWidgets(Frame frame, View host, List<View> found) {
+        frame.widgetsDirty = false;
+        List<View> stale = new ArrayList<>();
+        for (WeakReference<View> ref : frame.widgets) {
+            View w = ref.get();
+            if (w != null && !found.contains(w)) stale.add(w);
+        }
+        for (View w : stale) {
+            unpush(w, PUSHED.remove(w));
+            releaseDigitalWidget(w);
+        }
+        for (View w : new ArrayList<>(BIG_CLOCK_WIDGET_SHIFT.keySet())) {
+            if (w != null && !found.contains(w) && isDescendant(host, w) && w.isShown()) {
+                releaseFullscreenWidget(w);
+            }
+        }
+        for (View w : new ArrayList<>(DIGITAL_WIDGET_SHIFT.keySet())) {
+            if (w != null && !found.contains(w) && isDescendant(host, w) && w.isShown()) {
+                releaseDigitalWidget(w);
+            }
+        }
+        for (java.util.Iterator<Map.Entry<View, int[]>> it = PUSHED.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<View, int[]> e = it.next();
+            View w = e.getKey();
+            if (w != null && !found.contains(w) && isDescendant(host, w)) {
+                unpush(w, e.getValue());
+                it.remove();
+            }
+        }
+        frame.widgets.clear();
+        for (View w : found) {
+            frame.widgets.add(new WeakReference<>(w));
+            if (!HyperBigClock.enabled && !CompactClock.enabled
+                    && !isFullscreenWidget(w, entryName(w))
+                    && !PUSHED.containsKey(w) && w.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                PUSHED.put(w, new int[]{((ViewGroup.MarginLayoutParams) w.getLayoutParams()).topMargin, 0});
+            }
         }
     }
 
     private static void findBelow(View root, View v, int depth, RectF clock, Set<View> skip, Set<View> holders,
             List<View> out, float density, RectF tmp) {
         if (v.getVisibility() != View.VISIBLE || depth > 40) return;
-        if (!holders.contains(v) && v.getClass().getName().contains("Notification")) return;
+        if (!holders.contains(v) && (v.getClass().getName().contains("Notification") || isDate(v) || isAodView(v))) return;
         if (skip.contains(v)) return;
+        String id = entryName(v);
+        if ("tools_view".equals(id) || "quick_tools_view".equals(id) || "time_container_deep".equals(id)) return;
         if (v != root && !holders.contains(v)) {
+            float h = root.getHeight();
+            float minTop = clock.top + Math.min(clock.height() * 0.25f, 36f * density) - PUSH_TOLERANCE_DP * density;
+            if (isFullscreenWidget(v, id)) {
+                tmp.setEmpty();
+                collectWidgetBounds(v, root, tmp, new RectF());
+                if (!tmp.isEmpty() && tmp.right > clock.left && tmp.left < clock.right
+                        && tmp.bottom > clock.top && tmp.top < PUSH_MAX_TOP * h) {
+                    out.add(v);
+                }
+                return;
+            }
             tmp.set(0f, 0f, v.getWidth(), v.getHeight());
             if (!mapToRoot(root, v, tmp, true)) return;
             if (tmp.width() <= 0f || tmp.height() <= 0f) return;
             if (tmp.right <= clock.left || tmp.left >= clock.right || tmp.bottom <= clock.top) return;
-            float h = root.getHeight();
-            float minTop = clock.top + Math.min(clock.height() * 0.35f, 72f * density) - PUSH_TOLERANCE_DP * density;
             if (tmp.top >= minTop) {
                 if (tmp.top >= PUSH_MAX_TOP * h) return;
                 if (tmp.bottom <= PUSH_MAX_BOTTOM * h) {
@@ -780,6 +1714,20 @@ final class ClockLayout {
                 out.set(0f, baseline - dials[0].size, view.getWidth(), baseline);
                 return;
             }
+            HyperBigClockHook.BigClockSpan[] bigs = ((Spanned) raw).getSpans(0, raw.length(), HyperBigClockHook.BigClockSpan.class);
+            if (bigs.length > 0) {
+                float baseline = origin + layout.getLineBaseline(0);
+                float boxTop = baseline - (bigs[0].height - bigs[0].padBottom);
+                out.set(0f, boxTop, view.getWidth(), boxTop + bigs[0].height);
+                return;
+            }
+            CompactClockHook.CompactClockSpan[] compacts = ((Spanned) raw).getSpans(0, raw.length(), CompactClockHook.CompactClockSpan.class);
+            if (compacts.length > 0) {
+                float baseline = origin + layout.getLineBaseline(0);
+                float boxTop = baseline - (compacts[0].height - compacts[0].padBottom);
+                out.set(0f, boxTop, view.getWidth(), boxTop + compacts[0].height);
+                return;
+            }
         }
         for (int line = 0; line < layout.getLineCount(); line++) {
             int start = layout.getLineStart(line), end = Math.min(s.length(), layout.getLineEnd(line));
@@ -795,7 +1743,7 @@ final class ClockLayout {
         else out.set(0f, 0f, view.getWidth(), view.getHeight());
     }
 
-    private static boolean mapToRoot(View root, View v, RectF r, boolean stock) {
+    static boolean mapToRoot(View root, View v, RectF r, boolean stock) {
         View cur = v;
         while (cur != root) {
             Matrix m = cur.getMatrix();
@@ -804,6 +1752,14 @@ final class ClockLayout {
             if (stock) {
                 int[] p = PUSHED.get(cur);
                 if (p != null && p[1] != 0) r.offset(0f, -p[1]);
+                float[] widget = BIG_CLOCK_WIDGET_SHIFT.get(cur);
+                if (widget != null && Math.abs(cur.getTranslationY() - widget[0] - widget[1]) < 0.5f) {
+                    r.offset(0f, -widget[1]);
+                }
+                float[] dWidget = DIGITAL_WIDGET_SHIFT.get(cur);
+                if (dWidget != null && Math.abs(cur.getTranslationY() - dWidget[0] - dWidget[1]) < 0.5f) {
+                    r.offset(0f, -dWidget[1]);
+                }
             }
             ViewParent p = cur.getParent();
             if (!(p instanceof View)) return false;
@@ -812,6 +1768,122 @@ final class ClockLayout {
             cur = pv;
         }
         return true;
+    }
+
+    private static void alignFullscreenWidget(View widget, View host, float stockTop, float targetTop) {
+        float shift = (targetTop - stockTop) / Math.max(0.05f, ancestorScaleY(widget, host));
+        float[] state = BIG_CLOCK_WIDGET_SHIFT.get(widget);
+        float current = widget.getTranslationY();
+        float base = state != null && Math.abs(current - state[0] - state[1]) < 0.5f ? state[0] : current;
+        BIG_CLOCK_WIDGET_SHIFT.put(widget, new float[]{base, shift, targetTop});
+        if (Math.abs(current - base - shift) > 0.5f) widget.setTranslationY(base + shift);
+    }
+
+    private static void releaseFullscreenWidget(View widget) {
+        float[] state = BIG_CLOCK_WIDGET_SHIFT.remove(widget);
+        if (widget != null && state != null && Math.abs(widget.getTranslationY() - state[0] - state[1]) < 0.5f) {
+            widget.setTranslationY(state[0]);
+        }
+    }
+
+    private static void releaseFullscreenWidgets() {
+        for (View widget : new ArrayList<>(BIG_CLOCK_WIDGET_SHIFT.keySet())) releaseFullscreenWidget(widget);
+    }
+
+    private static void alignDigitalWidget(View widget, View host, float stockTop, float targetTop) {
+        float shift = (targetTop - stockTop) / Math.max(0.05f, ancestorScaleY(widget, host));
+        float[] state = DIGITAL_WIDGET_SHIFT.get(widget);
+        float current = widget.getTranslationY();
+        float base = state != null && Math.abs(current - state[0] - state[1]) < 0.5f ? state[0] : current;
+        DIGITAL_WIDGET_SHIFT.put(widget, new float[]{base, shift, targetTop});
+        if (Math.abs(current - base - shift) > 0.5f) widget.setTranslationY(base + shift);
+    }
+
+    private static void releaseDigitalWidget(View widget) {
+        float[] state = DIGITAL_WIDGET_SHIFT.remove(widget);
+        if (widget != null && state != null && Math.abs(widget.getTranslationY() - state[0] - state[1]) < 0.5f) {
+            widget.setTranslationY(state[0]);
+        }
+    }
+
+    private static void holdDigitalWidgetPositions(View root) {
+        if (root == null || DIGITAL_WIDGET_SHIFT.isEmpty()) return;
+        RectF bounds = new RectF();
+        RectF scratch = new RectF();
+        for (Map.Entry<View, float[]> entry : new ArrayList<>(DIGITAL_WIDGET_SHIFT.entrySet())) {
+            View widget = entry.getKey();
+            float[] state = entry.getValue();
+            if (widget == null || state == null || !widget.isShown() || widget.getRootView() != root) continue;
+            View host = keyguardHost(widget, root);
+            bounds.setEmpty();
+            collectWidgetBounds(widget, host, bounds, scratch);
+            if (!bounds.isEmpty()) alignDigitalWidget(widget, host, bounds.top, state[2]);
+        }
+    }
+
+    /**
+     * Lowest screen Y that an Adaptive Clock digit may stretch down to without touching a bottom-pinned
+     * widget (i.e. when {@code WidgetContainer} has already reached {@code tools_view} and cannot be pushed
+     * further down). Returns {@link Float#POSITIVE_INFINITY} when widgets have room to move or none overlap.
+     */
+    static float widgetStretchCeilingScreenY(View clockView, View decorRoot,
+            float digitLeftScreenX, float digitRightScreenX, float baselineScreenY) {
+        if (clockView == null || decorRoot == null) return Float.POSITIVE_INFINITY;
+        View host = keyguardHost(clockView, decorRoot);
+        if (host == null || host.getHeight() <= 0) return Float.POSITIVE_INFINITY;
+        List<View> widgets = new ArrayList<>();
+        findFullscreenWidgets(host, widgets);
+        if (widgets.isEmpty()) return Float.POSITIVE_INFINITY;
+        int[] hostLoc = new int[2];
+        host.getLocationOnScreen(hostLoc);
+        float density = host.getResources().getDisplayMetrics().density;
+        float gap = ADAPTIVE_WIDGET_GAP_DP * density;
+        float maxWidgetBottom = maxWidgetBottomInHost(host, gap);
+        RectF bounds = new RectF();
+        RectF scratch = new RectF();
+        float ceiling = Float.POSITIVE_INFINITY;
+        for (View w : widgets) {
+            if (!w.isAttachedToWindow() || w.getVisibility() != View.VISIBLE) continue;
+            bounds.setEmpty();
+            collectWidgetBounds(w, host, bounds, scratch);
+            if (bounds.isEmpty()) continue;
+            float wLeft = hostLoc[0] + bounds.left;
+            float wRight = hostLoc[0] + bounds.right;
+            if (wRight <= digitLeftScreenX || wLeft >= digitRightScreenX) continue;
+            float wTop = hostLoc[1] + bounds.top;
+            if (wTop < baselineScreenY - 12f * density) continue;
+            float lowestPossibleWidgetTop = hostLoc[1] + Math.max(bounds.top, maxWidgetBottom - bounds.height());
+            ceiling = Math.min(ceiling, lowestPossibleWidgetTop - gap);
+        }
+        return ceiling;
+    }
+
+    private static void holdFullscreenWidgetPositions(View root) {
+        if (root == null || BIG_CLOCK_WIDGET_SHIFT.isEmpty()) return;
+        RectF bounds = new RectF();
+        RectF scratch = new RectF();
+        for (Map.Entry<View, float[]> entry : new ArrayList<>(BIG_CLOCK_WIDGET_SHIFT.entrySet())) {
+            View widget = entry.getKey();
+            float[] state = entry.getValue();
+            if (widget == null || state == null || !widget.isShown() || widget.getRootView() != root) continue;
+            View host = keyguardHost(widget, root);
+            bounds.setEmpty();
+            collectWidgetBounds(widget, host, bounds, scratch);
+            if (!bounds.isEmpty()) alignFullscreenWidget(widget, host, bounds.top, state[2]);
+        }
+    }
+
+    private static float maxWidgetBottomInHost(View host, float gap) {
+        float hostH = host.getHeight();
+        View tools = findNamedDescendant(host, "tools_view", 0);
+        if (tools == null) tools = findNamedDescendant(host, "quick_tools_view", 0);
+        if (tools != null && tools.isShown() && tools.getHeight() > 0) {
+            RectF r = new RectF(0f, 0f, tools.getWidth(), tools.getHeight());
+            if (mapToRoot(host, tools, r, false) && r.top > hostH * 0.65f && r.top < hostH) {
+                return Math.max(hostH * 0.5f, r.top - gap);
+            }
+        }
+        return hostH;
     }
 
     private static void pushBy(View v, int[] p, int shift) {
@@ -850,7 +1922,10 @@ final class ClockLayout {
     private static void releaseFramePushed(Frame frame) {
         for (WeakReference<View> ref : frame.widgets) {
             View w = ref.get();
-            if (w != null) unpush(w, PUSHED.remove(w));
+            if (w != null) {
+                unpush(w, PUSHED.remove(w));
+                releaseDigitalWidget(w);
+            }
         }
         frame.widgets.clear();
         frame.widgetsDirty = true;
@@ -859,6 +1934,686 @@ final class ClockLayout {
     private static void releaseAllPushed() {
         for (Map.Entry<View, int[]> e : new ArrayList<>(PUSHED.entrySet())) unpush(e.getKey(), e.getValue());
         PUSHED.clear();
+        for (View widget : new ArrayList<>(DIGITAL_WIDGET_SHIFT.keySet())) releaseDigitalWidget(widget);
+        DIGITAL_WIDGET_SHIFT.clear();
+    }
+
+    // ------------------------------------------------------------------ HyperOS Big Clock full-screen framing
+
+    /**
+     * Positions HyperOS Big Clock full-screen like HyperOS 3:
+     * <ul>
+     *   <li>Hides the duplicate date and lock icon, and positions widgets below the rendered clock.</li>
+     *   <li>Removes horizontal side margins on {@code time_view} and unclips ancestors so edge-to-edge digits
+     *       never clip horizontally.</li>
+     *   <li>Locks every Big Clock TextView ({@code hourView} and {@code hourViewDof}) to the EXACT same screen
+     *       position and visual scale while OriginOS animates its clock containers.</li>
+     * </ul>
+     */
+    private static void applyBigClockFullscreen(Frame frame, boolean isAod) {
+        View root = frame.root.get();
+        if (root == null || !root.isAttachedToWindow()) return;
+        TextView anchor = null;
+        for (WeakReference<TextView> ref : frame.clocks) {
+            TextView c = ref.get();
+            if (c != null && c.isAttachedToWindow() && c.getVisibility() == View.VISIBLE
+                    && (getBigClockSpan(c) != null || getCompactClockSpan(c) != null)) {
+                anchor = c;
+                break;
+            }
+        }
+        if (anchor == null) return;
+        View host = keyguardHost(anchor, root);
+        if (!isLockHost(host)) return;
+        int hostW = host.getWidth(), hostH = host.getHeight();
+        if (hostW <= 0 || hostH <= 0) return;
+
+        boolean aodAnim = HyperBigClock.enabled && HyperBigClock.isAodAnimating();
+        // Hide duplicate date and lock-screen indicators outside the editor preview (skip tree walks during 120Hz AOD glide).
+        if (!aodAnim && "KeyguardOsView".equals(host.getClass().getSimpleName())) {
+            hideBigClockClutter(host, 0);
+        }
+        if (!aodAnim && !isAod && (frame.widgetsDirty || frame.widgets.isEmpty()) && !host.isLayoutRequested()) {
+            List<View> widgets = new ArrayList<>();
+            findFullscreenWidgets(host, widgets);
+            trackWidgets(frame, host, widgets);
+        }
+
+        // 2. Unclip ancestors, expand time_view side margins to full width, and lock position + scale
+        //    identically across Lock Screen, AOD, and AOD<->Keyguard transitions (zero jump / zero shrink).
+        RectF box = new RectF();
+        for (WeakReference<TextView> ref : frame.clocks) {
+            TextView c = ref.get();
+            if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE) continue;
+            if (keyguardHost(c, root) != host) continue;
+            HyperBigClockHook.BigClockSpan bigSpan = getBigClockSpan(c);
+            CompactClockHook.CompactClockSpan compactSpan = bigSpan == null ? getCompactClockSpan(c) : null;
+            if (bigSpan == null && compactSpan == null) continue;
+            if (!aodAnim) {
+                unclipAncestors(c, host);
+                expandTimeViewMargins(c, host);
+            } else {
+                View timeView = findNamedAncestor(c, "time_view");
+                if (timeView != null) {
+                    if (Math.abs(timeView.getTranslationX()) > 0.05f) timeView.setTranslationX(0f);
+                    if (Math.abs(timeView.getTranslationY()) > 0.05f) timeView.setTranslationY(0f);
+                    if (Math.abs(timeView.getScaleX() - 1f) > 0.001f) timeView.setScaleX(1f);
+                    if (Math.abs(timeView.getScaleY() - 1f) > 0.001f) timeView.setScaleY(1f);
+                }
+            }
+            if (c.isLayoutRequested()) continue;
+            positionBigClockView(c, host, bigSpan, box, 0.05f);
+        }
+        // OriginOS fades the same widgets out during screen-off. Keep their offset through that fade.
+        if (!isAod && !aodAnim) updateWidgetPush(frame, false, true, WIDGET_GAP_DP);
+    }
+
+    /**
+     * Lightweight O(1) per-VSYNC updater used during the HyperOS Lock Screen <-> AOD animation.
+     * Avoids full view-tree scans so translation and scale compensation run smoothly at 120 FPS.
+     */
+    static void updateBigClockAodPosition() {
+        if (!onMain() || !HyperBigClock.enabled || BIG_CLOCK_SHIFT.isEmpty()) return;
+        for (TextView c : BIG_CLOCK_SHIFT.keySet()) {
+            if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE
+                    || c.isLayoutRequested()) continue;
+            HyperBigClockHook.BigClockSpan bigSpan = getBigClockSpan(c);
+            if (bigSpan == null) continue;
+            View host = keyguardHost(c, c.getRootView());
+            if (!isLockHost(host) || host.getWidth() <= 0 || host.getHeight() <= 0) continue;
+            View timeView = findNamedAncestor(c, "time_view");
+            if (timeView != null) {
+                if (Math.abs(timeView.getTranslationX()) > 0.05f) timeView.setTranslationX(0f);
+                if (Math.abs(timeView.getTranslationY()) > 0.05f) timeView.setTranslationY(0f);
+                if (Math.abs(timeView.getScaleX() - 1f) > 0.001f) timeView.setScaleX(1f);
+                if (Math.abs(timeView.getScaleY() - 1f) > 0.001f) timeView.setScaleY(1f);
+            }
+            positionBigClockView(c, host, bigSpan, AOD_ANIM_BOX, 0.05f);
+        }
+    }
+
+    private static void positionBigClockView(TextView c, View host, HyperBigClockHook.BigClockSpan bigSpan,
+            RectF box, float epsilon) {
+        if (!clockInkBox(c, box)) return;
+        float[] state = BIG_CLOCK_SHIFT.get(c);
+        if (state == null) {
+            state = new float[]{c.getTranslationX(), c.getTranslationY(), c.getScaleX(), c.getScaleY()};
+            BIG_CLOCK_SHIFT.put(c, state);
+        }
+        int hostW = host.getWidth(), hostH = host.getHeight();
+        float inkHeight = box.height();
+        float defaultTop = bigSpan != null
+                ? HyperBigClock.targetTopInHost(bigSpan.style, hostH, Math.round(inkHeight))
+                : CompactClock.targetTopInHost(hostH);
+        float placedTop = placedClockTopInHost(c, host);
+        float maxTop = Math.max(defaultTop, hostH - inkHeight - hostH * 0.04f);
+        float lockTop = placedTop >= 0f
+                ? Math.max(defaultTop, Math.min(placedTop, maxTop))
+                : defaultTop;
+        float targetTop = lockTop;
+        if (bigSpan != null) {
+            float aodProg = HyperBigClock.currentAodProgress(bigSpan.aod || isAodView(c));
+            if (aodProg > 0.001f) {
+                float aodTop = HyperBigClock.aodCenterTopInHost(hostH, Math.round(inkHeight));
+                targetTop = lockTop + (aodTop - lockTop) * aodProg;
+            }
+        }
+        // Counter ancestor animations while keeping the clock at exact 1:1 visual scale.
+        float ancSx = clampAncestorScale(ancestorScaleX(c, host));
+        float ancSy = clampAncestorScale(ancestorScaleY(c, host));
+        float wantSx = 1f / ancSx;
+        float wantSy = 1f / ancSy;
+        if (Math.abs(c.getScaleX() - wantSx) > 0.001f) {
+            c.setPivotX(c.getWidth() / 2f);
+            c.setPivotY(0f);
+            c.setScaleX(wantSx);
+        }
+        if (Math.abs(c.getScaleY() - wantSy) > 0.001f) {
+            c.setPivotX(c.getWidth() / 2f);
+            c.setPivotY(0f);
+            c.setScaleY(wantSy);
+        }
+
+        if (!mapToRoot(host, c, box, false)) return;
+
+        float errX = hostW / 2f - box.centerX();
+        float errY = targetTop - box.top;
+        if (Math.abs(errX) > epsilon) {
+            c.setTranslationX(c.getTranslationX() + errX / ancSx);
+        }
+        if (Math.abs(errY) > epsilon) {
+            c.setTranslationY(c.getTranslationY() + errY / ancSy);
+        }
+    }
+
+    static boolean fullscreenWidgetInkBox(TextView view, RectF out) {
+        Layout layout = view.getLayout();
+        if (layout == null || layout.getLineCount() == 0) return false;
+        int heightAboveBaseline;
+        HyperBigClockHook.BigClockSpan big = getBigClockSpan(view);
+        if (big != null) {
+            big.inkBounds(view.getPaint(), out);
+            heightAboveBaseline = big.height - big.padBottom;
+        } else {
+            CompactClockHook.CompactClockSpan compact = getCompactClockSpan(view);
+            if (compact == null) return false;
+            compact.inkBounds(view.getPaint(), out);
+            heightAboveBaseline = compact.height - compact.padBottom;
+        }
+        if (out.isEmpty()) return false;
+        int padTop = view.getExtendedPaddingTop();
+        int space = view.getHeight() - padTop - view.getExtendedPaddingBottom() - layout.getHeight();
+        int gravity = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+        int offset = gravity == Gravity.BOTTOM ? space : gravity == Gravity.CENTER_VERTICAL ? space / 2 : 0;
+        float left = view.getCompoundPaddingLeft() + layout.getLineLeft(0) - view.getScrollX();
+        float baseline = padTop + Math.max(0, offset) + layout.getLineBaseline(0)
+                - view.getScrollY() - layout.getLineTop(0);
+        out.offset(left, baseline - heightAboveBaseline);
+        return true;
+    }
+
+    private static void findFullscreenWidgets(View view, List<View> widgets) {
+        if (view.getVisibility() != View.VISIBLE || isAodView(view)) return;
+        String id = entryName(view);
+        if ("tools_view".equals(id) || "quick_tools_view".equals(id) || "time_container_deep".equals(id)) return;
+        if (isFullscreenWidget(view, id)) {
+            widgets.add(view);
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                findFullscreenWidgets(group.getChildAt(i), widgets);
+            }
+        }
+    }
+
+    private static boolean isFullscreenWidget(View view, String id) {
+        String simple = view.getClass().getSimpleName();
+        return "keyguard_widget_container".equals(id) || "WidgetContainer".equals(simple)
+                || "InfoWidgetContainer".equals(simple)
+                || view instanceof AppWidgetHostView;
+    }
+
+    private static void collectWidgetBounds(View view, View host, RectF out, RectF scratch) {
+        if (view.getVisibility() != View.VISIBLE || view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        collectAppWidgetBounds(view, host, out, scratch);
+        if (!out.isEmpty()) return;
+        scratch.set(view.getPaddingLeft(), view.getPaddingTop(),
+                view.getWidth() - view.getPaddingRight(), view.getHeight() - view.getPaddingBottom());
+        if (scratch.isEmpty()) scratch.set(0f, 0f, view.getWidth(), view.getHeight());
+        if (!scratch.isEmpty() && mapToRoot(host, view, scratch, true)) out.union(scratch);
+    }
+
+    private static void collectAppWidgetBounds(View view, View host, RectF out, RectF scratch) {
+        if (view.getVisibility() != View.VISIBLE || view.getWidth() <= 0 || view.getHeight() <= 0) return;
+        if (view instanceof AppWidgetHostView) {
+            // Vivo's templates add a transparent inset around the actual card in each widget cell.
+            View card = findNamedDescendant(view, "template_normal_view", 0);
+            if (card != null && card.isShown() && card.getWidth() > 0 && card.getHeight() > 0) {
+                scratch.set(0f, 0f, card.getWidth(), card.getHeight());
+            } else {
+                card = view;
+                scratch.set(view.getPaddingLeft(), view.getPaddingTop(),
+                        view.getWidth() - view.getPaddingRight(), view.getHeight() - view.getPaddingBottom());
+            }
+            if (!scratch.isEmpty() && mapToRoot(host, card, scratch, true)) out.union(scratch);
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectAppWidgetBounds(group.getChildAt(i), host, out, scratch);
+            }
+        }
+    }
+
+    private static float clampAncestorScale(float s) {
+        return Math.max(0.65f, Math.min(1.5f, s));
+    }
+
+    private static void expandTimeViewMargins(View c, View host) {
+        int hostW = host.getWidth(), hostH = host.getHeight();
+        // Ensure hourView itself wraps its full BigClockSpan height rather than being constrained by a fixed row height.
+        ViewGroup.LayoutParams clp = c.getLayoutParams();
+        if (clp != null && clp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            if (!BIG_CLOCK_CONTAINER.containsKey(c)) {
+                BIG_CLOCK_CONTAINER.put(c, new int[]{clp.width, clp.height, 0, 0});
+            }
+            clp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            c.setLayoutParams(clp);
+        }
+        for (View cur = parent(c); cur != null && cur != host; cur = parent(cur)) {
+            String entry = entryName(cur);
+            if ("time_view".equals(entry)) {
+                // Keep time_view full-screen [0, 0, hostW, hostH] at zero translation/scale with
+                // forceHasOverlappingRendering(false). Otherwise, when S1StateAnimator animates
+                // timeViewDof alpha (0 < alpha < 1) during rapid power toggles, HWUI creates an
+                // offscreen saveLayer clipped to time_view's bounds (ignoring clipChildren=false)
+                // and slices off the top half of the Big Clock digits.
+                if (BIG_CLOCK_NON_OVERLAPPING.add(cur)) {
+                    try { cur.forceHasOverlappingRendering(false); } catch (Throwable ignored) { }
+                }
+                if (!BIG_CLOCK_TIMEVIEW_TRANSFORM.containsKey(cur)) {
+                    BIG_CLOCK_TIMEVIEW_TRANSFORM.put(cur, new float[]{
+                            cur.getTranslationX(), cur.getTranslationY(), cur.getScaleX(), cur.getScaleY()
+                    });
+                }
+                if (Math.abs(cur.getTranslationX()) > 0.5f) cur.setTranslationX(0f);
+                if (Math.abs(cur.getTranslationY()) > 0.5f) cur.setTranslationY(0f);
+                if (Math.abs(cur.getScaleX() - 1f) > 0.002f) cur.setScaleX(1f);
+                if (Math.abs(cur.getScaleY() - 1f) > 0.002f) cur.setScaleY(1f);
+
+                ViewGroup.LayoutParams raw = cur.getLayoutParams();
+                if (!(raw instanceof ViewGroup.MarginLayoutParams)) continue;
+                ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) raw;
+                boolean needWidth = hostW > 0 && lp.width != hostW && lp.width != ViewGroup.LayoutParams.MATCH_PARENT;
+                boolean needHeight = hostH > 0
+                        ? (lp.height != hostH && lp.height != ViewGroup.LayoutParams.MATCH_PARENT)
+                        : lp.height != ViewGroup.LayoutParams.WRAP_CONTENT;
+                boolean needMargins = lp.leftMargin != 0 || lp.topMargin != 0
+                        || lp.rightMargin != 0 || lp.bottomMargin != 0;
+                boolean needPad = cur.getPaddingLeft() != 0 || cur.getPaddingTop() != 0
+                        || cur.getPaddingRight() != 0 || cur.getPaddingBottom() != 0;
+                if (needWidth || needHeight || needMargins || needPad) {
+                    int[] saved = BIG_CLOCK_MARGINS.get(cur);
+                    if (saved == null) {
+                        BIG_CLOCK_MARGINS.put(cur, new int[]{
+                                lp.width, lp.height,
+                                lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin,
+                                cur.getPaddingLeft(), cur.getPaddingTop(),
+                                cur.getPaddingRight(), cur.getPaddingBottom()
+                        });
+                    } else if (BIG_CLOCK_TIMEVIEW_LP.get(cur) != lp || lp.topMargin != 0) {
+                        // OriginOS updated time_view's placement (e.g. user dragged the clock lower/higher).
+                        saved[3] = lp.topMargin;
+                    }
+                    if (needWidth) lp.width = hostW;
+                    if (needHeight) lp.height = hostH > 0 ? hostH : ViewGroup.LayoutParams.WRAP_CONTENT;
+                    lp.leftMargin = 0;
+                    lp.topMargin = 0;
+                    lp.rightMargin = 0;
+                    lp.bottomMargin = 0;
+                    if (needWidth || needHeight || needMargins) cur.setLayoutParams(lp);
+                    if (needPad) cur.setPadding(0, 0, 0, 0);
+                }
+                BIG_CLOCK_TIMEVIEW_LP.put(cur, lp);
+            } else if ("time_container".equals(entry) || "time_container_deep".equals(entry)) {
+                if (BIG_CLOCK_NON_OVERLAPPING.add(cur)) {
+                    try { cur.forceHasOverlappingRendering(false); } catch (Throwable ignored) { }
+                }
+                // OriginOS constrains time_container above tools_view (~2073px), which clips tall Big Clocks
+                // and prevents them from extending cleanly underneath the fingerprint icon like HyperOS 3.
+                ViewGroup.LayoutParams raw = cur.getLayoutParams();
+                if (raw == null) continue;
+                int aboveRule = 0;
+                if (raw instanceof android.widget.RelativeLayout.LayoutParams) {
+                    aboveRule = ((android.widget.RelativeLayout.LayoutParams) raw).getRule(android.widget.RelativeLayout.ABOVE);
+                }
+                int bottomMargin = raw instanceof ViewGroup.MarginLayoutParams
+                        ? ((ViewGroup.MarginLayoutParams) raw).bottomMargin : 0;
+                boolean needH = hostH > 0 && raw.height != hostH && raw.height != ViewGroup.LayoutParams.MATCH_PARENT;
+                if (needH || aboveRule != 0 || bottomMargin != 0) {
+                    if (!BIG_CLOCK_CONTAINER.containsKey(cur)) {
+                        BIG_CLOCK_CONTAINER.put(cur, new int[]{raw.width, raw.height, aboveRule, bottomMargin});
+                    }
+                    if (hostH > 0) raw.height = hostH;
+                    if (raw instanceof android.widget.RelativeLayout.LayoutParams && aboveRule != 0) {
+                        ((android.widget.RelativeLayout.LayoutParams) raw).removeRule(android.widget.RelativeLayout.ABOVE);
+                    }
+                    if (raw instanceof ViewGroup.MarginLayoutParams) {
+                        ((ViewGroup.MarginLayoutParams) raw).bottomMargin = 0;
+                    }
+                    cur.setLayoutParams(raw);
+                }
+            }
+        }
+    }
+
+    private static float placedClockTopInHost(TextView clock, View host) {
+        View timeView = findNamedAncestor(clock, "time_view");
+        float marginTop = -1f;
+        for (Object comp : new ArrayList<>(COMPONENTS)) {
+            if (comp == null) continue;
+            boolean matches = false;
+            if (timeView != null) {
+                View tv = viewField(comp, "timeView", View.class);
+                View tvDof = viewField(comp, "timeViewDof", View.class);
+                matches = timeView == tv || timeView == tvDof;
+            }
+            if (!matches) {
+                matches = clock == AnalogClock.primaryView(comp, false)
+                        || clock == AnalogClock.primaryView(comp, true);
+            }
+            if (!matches) continue;
+            Field f = PluginHooks.findField(comp.getClass(), "timeViewMarginTop");
+            if (f != null) {
+                try {
+                    Object v = f.get(comp);
+                    if (v instanceof Number) {
+                        float mt = ((Number) v).floatValue();
+                        if (mt >= 0f) {
+                            marginTop = mt;
+                            break;
+                        }
+                    }
+                } catch (IllegalAccessException | RuntimeException ignored) { }
+            }
+        }
+        if (marginTop < 0f && timeView != null) {
+            int[] saved = BIG_CLOCK_MARGINS.get(timeView);
+            if (saved != null && saved.length > 3 && saved[3] > 0) {
+                marginTop = saved[3];
+            } else if (timeView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                int mt = ((ViewGroup.MarginLayoutParams) timeView.getLayoutParams()).topMargin;
+                if (mt > 0) marginTop = mt;
+            }
+        }
+        if (marginTop < 0f) return -1f;
+        View parent = timeView != null ? parent(timeView) : null;
+        if (parent != null && parent != host) {
+            RectF origin = new RectF(0f, 0f, 1f, 1f);
+            if (mapToRoot(host, parent, origin, false)) {
+                return origin.top + marginTop;
+            }
+        }
+        return marginTop;
+    }
+
+    private static HyperBigClockHook.BigClockSpan getBigClockSpan(TextView tv) {
+        CharSequence raw = tv != null ? tv.getText() : null;
+        if (!(raw instanceof Spanned)) return null;
+        HyperBigClockHook.BigClockSpan[] spans =
+                ((Spanned) raw).getSpans(0, raw.length(), HyperBigClockHook.BigClockSpan.class);
+        return spans.length > 0 ? spans[0] : null;
+    }
+
+    private static CompactClockHook.CompactClockSpan getCompactClockSpan(TextView tv) {
+        CharSequence raw = tv != null ? tv.getText() : null;
+        if (!(raw instanceof Spanned)) return null;
+        CompactClockHook.CompactClockSpan[] spans =
+                ((Spanned) raw).getSpans(0, raw.length(), CompactClockHook.CompactClockSpan.class);
+        return spans.length > 0 ? spans[0] : null;
+    }
+
+    private static boolean compactClockSpanBox(TextView view, CompactClockHook.CompactClockSpan span, RectF out) {
+        Layout layout = view.getLayout();
+        if (layout == null || layout.getLineCount() == 0) return false;
+        int padTop = view.getExtendedPaddingTop();
+        int avail = view.getHeight() - padTop - view.getExtendedPaddingBottom();
+        int vg = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+        int vOff = vg == Gravity.BOTTOM ? avail - layout.getHeight()
+                : vg == Gravity.CENTER_VERTICAL ? (avail - layout.getHeight()) / 2 : 0;
+        float origin = padTop + Math.max(0, vOff) - view.getScrollY() - layout.getLineTop(0);
+        float baseline = origin + layout.getLineBaseline(0);
+        float left = view.getCompoundPaddingLeft() + layout.getLineLeft(0);
+        float boxTop = baseline - (span.height - span.padBottom);
+        out.set(left + span.padX, boxTop + span.padTop,
+                left + span.width - span.padX, boxTop + span.height - span.padBottom);
+        return out.width() > 0f && out.height() > 0f;
+    }
+
+    private static boolean bigClockSpanBox(TextView view, HyperBigClockHook.BigClockSpan span, RectF out) {
+        Layout layout = view.getLayout();
+        if (layout == null || layout.getLineCount() == 0) return false;
+        int padTop = view.getExtendedPaddingTop();
+        int avail = view.getHeight() - padTop - view.getExtendedPaddingBottom();
+        int vg = view.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+        int vOff = vg == Gravity.BOTTOM ? avail - layout.getHeight()
+                : vg == Gravity.CENTER_VERTICAL ? (avail - layout.getHeight()) / 2 : 0;
+        float origin = padTop + Math.max(0, vOff) - view.getScrollY() - layout.getLineTop(0);
+        float baseline = origin + layout.getLineBaseline(0);
+        float left = view.getCompoundPaddingLeft() + layout.getLineLeft(0);
+        float boxTop = baseline - (span.height - span.padBottom);
+        // Align on the visible ink area inside the span's bleed padding.
+        out.set(left + span.padX, boxTop + span.padTop,
+                left + span.width - span.padX, boxTop + span.height - span.padBottom);
+        return out.width() > 0f && out.height() > 0f;
+    }
+
+    private static float ancestorScaleX(View v, View host) {
+        float s = 1f;
+        for (View cur = parent(v); cur != null && cur != host; cur = parent(cur)) {
+            float sx = cur.getScaleX();
+            if (sx > 0.05f) s *= sx;
+        }
+        return s;
+    }
+
+    private static float ancestorScaleY(View v, View host) {
+        float s = 1f;
+        for (View cur = parent(v); cur != null && cur != host; cur = parent(cur)) {
+            float sy = cur.getScaleY();
+            if (sy > 0.05f) s *= sy;
+        }
+        return s;
+    }
+
+    private static void unclipAncestors(View v, View host) {
+        for (View cur = parent(v); cur != null && cur != host; cur = parent(cur)) {
+            if (!(cur instanceof ViewGroup)) continue;
+            ViewGroup g = (ViewGroup) cur;
+            if (!BIG_CLOCK_CLIP.containsKey(g)) {
+                BIG_CLOCK_CLIP.put(g, new boolean[]{g.getClipChildren(), g.getClipToPadding()});
+            }
+            if (g.getClipChildren()) g.setClipChildren(false);
+            if (g.getClipToPadding()) g.setClipToPadding(false);
+        }
+    }
+
+    private static void hideBigClockClutter(View v, int depth) {
+        if (v == null || depth > 24 || v.getVisibility() == View.GONE) return;
+        String entry = entryName(v);
+        if (isFullscreenWidget(v, entry)) return;
+        boolean clutter = "tv_date_and_week".equals(entry)
+                || "tv_chinese_date".equals(entry)
+                || "battery_gradient_frame_layout".equals(entry)
+                || "battery_layout_inside".equals(entry)
+                || "battery_layout_outside".equals(entry)
+                || "ll_fulltype_charge".equals(entry);
+        if (clutter) {
+            if (v.getVisibility() == View.VISIBLE) {
+                BIG_CLOCK_HIDDEN.add(v);
+                v.setVisibility(View.INVISIBLE);
+            }
+            return;
+        }
+        // Never hide bottom shortcuts, notifications, or wallpaper layers.
+        if ("tools_view".equals(entry) || "quick_tools_view".equals(entry)) return;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                hideBigClockClutter(g.getChildAt(i), depth + 1);
+            }
+        }
+    }
+
+    private static boolean isLockIconView(View v, String entry) {
+        if ("vivo_password_unlock_icon_container".equals(entry)
+                || "vivo_password_unlock_icon".equals(entry)
+                || "vivo_smart_unlock_container".equals(entry)
+                || "vivo_smart_unlock_icon".equals(entry)
+                || "lock_icon_view".equals(entry)
+                || "device_entry_icon_view".equals(entry)) {
+            return true;
+        }
+        String simple = v.getClass().getSimpleName();
+        return "PasswordUnlockView".equals(simple)
+                || "VivoSmartUnlockView".equals(simple)
+                || "LockIconView".equals(simple)
+                || "DeviceEntryIconView".equals(simple);
+    }
+
+    private static void hideLockIcons(View v, int depth) {
+        if (v == null || depth > 24) return;
+        String entry = entryName(v);
+        if (isLockIconView(v, entry)) {
+            LOCK_ICON_VIEWS.add(v);
+            if (v.getVisibility() == View.VISIBLE) {
+                LOCK_ICON_HIDDEN.add(v);
+                v.setVisibility(View.INVISIBLE);
+            }
+            return;
+        }
+        if (v.getVisibility() == View.GONE) return;
+        if ("tools_view".equals(entry) || "quick_tools_view".equals(entry)) return;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                hideLockIcons(g.getChildAt(i), depth + 1);
+            }
+        }
+    }
+
+    /** O(1) check on already-discovered lock icon views so they never flash during 120Hz AOD/wake animations. */
+    static void enforceLockIconsHidden() {
+        if (!lockIconHidden || LOCK_ICON_VIEWS.isEmpty()) return;
+        for (View v : LOCK_ICON_VIEWS) {
+            if (v != null && v.getVisibility() == View.VISIBLE) {
+                LOCK_ICON_HIDDEN.add(v);
+                v.setVisibility(View.INVISIBLE);
+            }
+        }
+    }
+
+    private static void releaseLockIconHidden() {
+        LOCK_ICON_VIEWS.clear();
+        if (LOCK_ICON_HIDDEN.isEmpty()) return;
+        for (View v : new ArrayList<>(LOCK_ICON_HIDDEN)) {
+            try {
+                if (v != null && v.getVisibility() == View.INVISIBLE) v.setVisibility(View.VISIBLE);
+            } catch (Throwable t) { HookEntry.log("restore lock icon", t); }
+        }
+        LOCK_ICON_HIDDEN.clear();
+    }
+
+    private static String entryName(View v) {
+        int id = v.getId();
+        if (id == View.NO_ID || (id >>> 24) == 0) return null;
+        Resources res = v.getResources();
+        Map<Integer, String> cache = ENTRY_NAMES.get(res);
+        if (cache == null) {
+            cache = new HashMap<>();
+            ENTRY_NAMES.put(res, cache);
+        }
+        if (cache.containsKey(id)) return cache.get(id);
+        String name = null;
+        try {
+            name = res.getResourceEntryName(id);
+        } catch (Resources.NotFoundException ignored) { }
+        cache.put(id, name);
+        return name;
+    }
+
+    private static void releaseBigClock() {
+        releaseFullscreenWidgets();
+        releaseBigClockFraming();
+    }
+
+    private static void releaseBigClockFraming() {
+        if (!BIG_CLOCK_SHIFT.isEmpty()) {
+            for (Map.Entry<TextView, float[]> e : new ArrayList<>(BIG_CLOCK_SHIFT.entrySet())) {
+                TextView c = e.getKey();
+                float[] s = e.getValue();
+                if (c != null && s != null) {
+                    try {
+                        c.setTranslationX(s[0]);
+                        c.setTranslationY(s[1]);
+                        c.setScaleX(s[2]);
+                        c.setScaleY(s[3]);
+                    } catch (Throwable t) { HookEntry.log("restore big clock pos", t); }
+                }
+            }
+            BIG_CLOCK_SHIFT.clear();
+        }
+        if (!BIG_CLOCK_TIMEVIEW_TRANSFORM.isEmpty()) {
+            for (Map.Entry<View, float[]> e : new ArrayList<>(BIG_CLOCK_TIMEVIEW_TRANSFORM.entrySet())) {
+                View v = e.getKey();
+                float[] s = e.getValue();
+                if (v != null && s != null && s.length >= 4) {
+                    try {
+                        v.setTranslationX(s[0]);
+                        v.setTranslationY(s[1]);
+                        v.setScaleX(s[2]);
+                        v.setScaleY(s[3]);
+                    } catch (Throwable t) { HookEntry.log("restore big clock timeview transform", t); }
+                }
+            }
+            BIG_CLOCK_TIMEVIEW_TRANSFORM.clear();
+        }
+        if (!BIG_CLOCK_NON_OVERLAPPING.isEmpty()) {
+            for (View v : new ArrayList<>(BIG_CLOCK_NON_OVERLAPPING)) {
+                if (v != null) {
+                    try { v.forceHasOverlappingRendering(true); } catch (Throwable ignored) { }
+                }
+            }
+            BIG_CLOCK_NON_OVERLAPPING.clear();
+        }
+        if (!BIG_CLOCK_MARGINS.isEmpty()) {
+            for (Map.Entry<View, int[]> e : new ArrayList<>(BIG_CLOCK_MARGINS.entrySet())) {
+                View v = e.getKey();
+                int[] orig = e.getValue();
+                if (v != null && orig != null && orig.length >= 10
+                        && v.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    try {
+                        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) v.getLayoutParams();
+                        lp.width = orig[0];
+                        lp.height = orig[1];
+                        lp.leftMargin = orig[2];
+                        lp.topMargin = orig[3];
+                        lp.rightMargin = orig[4];
+                        lp.bottomMargin = orig[5];
+                        v.setLayoutParams(lp);
+                        v.setPadding(orig[6], orig[7], orig[8], orig[9]);
+                    } catch (Throwable t) { HookEntry.log("restore big clock margins", t); }
+                }
+            }
+            BIG_CLOCK_MARGINS.clear();
+        }
+        BIG_CLOCK_TIMEVIEW_LP.clear();
+        if (!BIG_CLOCK_CONTAINER.isEmpty()) {
+            for (Map.Entry<View, int[]> e : new ArrayList<>(BIG_CLOCK_CONTAINER.entrySet())) {
+                View v = e.getKey();
+                int[] orig = e.getValue();
+                if (v != null && orig != null && orig.length >= 4 && v.getLayoutParams() != null) {
+                    try {
+                        ViewGroup.LayoutParams lp = v.getLayoutParams();
+                        lp.width = orig[0];
+                        lp.height = orig[1];
+                        if (lp instanceof android.widget.RelativeLayout.LayoutParams && orig[2] != 0) {
+                            ((android.widget.RelativeLayout.LayoutParams) lp)
+                                    .addRule(android.widget.RelativeLayout.ABOVE, orig[2]);
+                        }
+                        if (lp instanceof ViewGroup.MarginLayoutParams) {
+                            ((ViewGroup.MarginLayoutParams) lp).bottomMargin = orig[3];
+                        }
+                        v.setLayoutParams(lp);
+                    } catch (Throwable t) { HookEntry.log("restore big clock container", t); }
+                }
+            }
+            BIG_CLOCK_CONTAINER.clear();
+        }
+        if (!BIG_CLOCK_CLIP.isEmpty()) {
+            for (Map.Entry<ViewGroup, boolean[]> e : new ArrayList<>(BIG_CLOCK_CLIP.entrySet())) {
+                ViewGroup g = e.getKey();
+                boolean[] orig = e.getValue();
+                if (g != null && orig != null) {
+                    try {
+                        g.setClipChildren(orig[0]);
+                        g.setClipToPadding(orig[1]);
+                    } catch (Throwable t) { HookEntry.log("restore big clock clip", t); }
+                }
+            }
+            BIG_CLOCK_CLIP.clear();
+        }
+        if (!BIG_CLOCK_HIDDEN.isEmpty()) {
+            for (View v : new ArrayList<>(BIG_CLOCK_HIDDEN)) {
+                try {
+                    if (v != null && v.getVisibility() == View.INVISIBLE) v.setVisibility(View.VISIBLE);
+                } catch (Throwable t) { HookEntry.log("restore big clock clutter", t); }
+            }
+            BIG_CLOCK_HIDDEN.clear();
+        }
     }
 
     // ------------------------------------------------------------------ reversible date changes
@@ -949,6 +2704,26 @@ final class ClockLayout {
 
     static boolean isDateName(List<String> w) {
         return !isWidgetName(w) && (w.contains("date") || w.contains("lunar") || w.contains("week") || w.contains("weekday"));
+    }
+
+    static boolean isAodView(View v) {
+        String className = v.getClass().getName().toLowerCase(Locale.ROOT);
+        if (className.contains("aod") || className.contains("nightpearl")) return true;
+        String id = vivoId(v);
+        if (id != null && words(id).contains("aod")) return true;
+        int resId = v.getId();
+        if (resId != View.NO_ID && (resId >>> 24) != 0) {
+            try {
+                Resources res = v.getResources();
+                if (res != null) {
+                    String pkg = res.getResourcePackageName(resId);
+                    if (pkg != null && pkg.toLowerCase(Locale.ROOT).contains("aod")) return true;
+                    String entry = res.getResourceEntryName(resId);
+                    if (entry != null && words(entry).contains("aod")) return true;
+                }
+            } catch (Resources.NotFoundException ignored) { }
+        }
+        return false;
     }
 
     private static boolean isWidgetName(List<String> w) {

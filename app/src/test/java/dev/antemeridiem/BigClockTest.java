@@ -40,7 +40,7 @@ public class BigClockTest {
             v.setText(text); BigClock.apply(v, true);
             Spannable s = (Spannable) v.getText();
             assertEquals("11:39", s.toString());
-            assertEquals(4, s.getSpans(0, 5, ReplacementSpan.class).length);
+            assertEquals(5, s.getSpans(0, 5, ReplacementSpan.class).length);
             assertEquals(1, s.getSpans(0, 5, ForegroundColorSpan.class).length);
             v.measure(android.view.View.MeasureSpec.makeMeasureSpec(900, 1073741824), android.view.View.MeasureSpec.makeMeasureSpec(300, 1073741824));
             v.layout(0,0,900,300);

@@ -6,10 +6,15 @@ import android.content.Intent;
 import android.content.Context;
 import android.database.ContentObserver;
 import android.content.res.ColorStateList;
-import android.graphics.Typeface;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -190,81 +195,185 @@ public final class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ clock layout
 
-    /** Digital / analog digit layout of the lock screen clock, with the hands switch for the analog one. */
+    /** Digital / analog / HyperOS / Compact layout of the lock screen clock. */
     private View layoutCard() {
         LinearLayout c = card();
         c.addView(header(getString(R.string.layout_title)));
 
-        PixelSegmentedControl seg = new PixelSegmentedControl(this);
-        seg.setColors(sc);
-        TextView digital = segment(getString(R.string.layout_digital));
-        TextView analog = segment(getString(R.string.layout_analog));
-        seg.addView(digital, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        seg.addView(analog, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        c.addView(seg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
         LinearLayout digitalOptions = new LinearLayout(this);
         digitalOptions.setOrientation(LinearLayout.VERTICAL);
-        digitalOptions.setPadding(0, dp(12), 0, 0);
+        digitalOptions.setPadding(0, dp(8), 0, 0);
         digitalOptions.addView(slider(getString(R.string.analog_size), ClockLayout.MIN_DIGITAL_SCALE,
                 ClockLayout.MAX_DIGITAL_SCALE, SCALE_STEP, store.digitalScale(),
                 v -> getString(R.string.clock_size_value, v), store::setDigitalScale));
-        c.addView(digitalOptions);
 
         LinearLayout analogOptions = new LinearLayout(this);
         analogOptions.setOrientation(LinearLayout.VERTICAL);
-        analogOptions.setPadding(0, dp(12), 0, 0);
+        analogOptions.setPadding(0, dp(8), 0, 0);
         analogOptions.addView(slider(getString(R.string.analog_size), AnalogClock.MIN_SCALE,
                 AnalogClock.MAX_SCALE, SCALE_STEP, store.analogScale(),
                 v -> getString(R.string.clock_size_value, v), store::setAnalogScale));
-        c.addView(analogOptions);
+        analogOptions.addView(switchRow(getString(R.string.analog_hands),
+                store.analogHands(), store::setAnalogHands));
 
-        LinearLayout hands = new LinearLayout(this);
-        hands.setOrientation(LinearLayout.HORIZONTAL);
-        hands.setGravity(Gravity.CENTER_VERTICAL);
-        hands.setMinimumHeight(dp(56));
-        hands.setPadding(dp(14), dp(4), dp(8), dp(4));
-        hands.setBackground(ripple(round(surfaceHigh, dp(10)), dp(10), cAccent));
-        TextView label = text(getString(R.string.analog_hands), 16, cText);
-        label.setTypeface(uiFont(600));
-        hands.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        PixelSwitch sw = new PixelSwitch(this);
-        sw.setColors(sc);
-        sw.setChecked(store.analogHands(), false);
-        sw.setContentDescription(getString(R.string.analog_hands));
-        sw.setOnCheckedChangeListener(on -> store.setAnalogHands(on));
-        hands.addView(sw, new LinearLayout.LayoutParams(dp(52), dp(48)));
-        hands.setOnClickListener(v -> sw.toggle());
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = dp(10);
-        analogOptions.addView(hands, hlp);
+        LinearLayout bigClockOptions = new LinearLayout(this);
+        bigClockOptions.setOrientation(LinearLayout.VERTICAL);
+        bigClockOptions.setPadding(0, dp(8), 0, 0);
+        bigClockOptions.addView(hyperStyleRow());
+        bigClockOptions.addView(spaced(slider(getString(R.string.analog_size), HyperBigClock.MIN_SCALE,
+                HyperBigClock.MAX_SCALE, SCALE_STEP, store.bigClockScale(),
+                v -> getString(R.string.clock_size_value, v), store::setBigClockScale), 8));
+        bigClockOptions.addView(switchRow(getString(R.string.big_clock_outline_hour),
+                store.bigClockOutlineHour(), store::setBigClockOutlineHour));
+        bigClockOptions.addView(switchRow(getString(R.string.big_clock_outline_minute),
+                store.bigClockOutlineMinute(), store::setBigClockOutlineMinute));
+        bigClockOptions.addView(switchRow(getString(R.string.big_clock_dim_minute),
+                store.bigClockDimMinute(), store::setBigClockDimMinute));
 
-        Runnable sync = () -> {
-            boolean on = store.analogLayout();
-            digital.setTextColor(on ? cSub : sc.onSecondaryContainer);
-            analog.setTextColor(on ? sc.onSecondaryContainer : cSub);
-            digital.setSelected(!on);
-            analog.setSelected(on);
-            digitalOptions.setVisibility(on ? View.GONE : View.VISIBLE);
-            analogOptions.setVisibility(on ? View.VISIBLE : View.GONE);
+        LinearLayout compactOptions = new LinearLayout(this);
+        compactOptions.setOrientation(LinearLayout.VERTICAL);
+        compactOptions.setPadding(0, dp(8), 0, 0);
+        compactOptions.addView(slider(getString(R.string.analog_size), CompactClock.MIN_SCALE,
+                CompactClock.MAX_SCALE, SCALE_STEP, store.compactClockScale(),
+                v -> getString(R.string.clock_size_value, v), store::setCompactClockScale));
+
+        LinearLayout depthOptions = new LinearLayout(this);
+        depthOptions.setOrientation(LinearLayout.VERTICAL);
+        depthOptions.addView(switchRow(getString(R.string.clock_front_hour),
+                store.clockFrontHour(), store::setClockFrontHour));
+        depthOptions.addView(switchRow(getString(R.string.clock_front_minute),
+                store.clockFrontMinute(), store::setClockFrontMinute));
+
+        Runnable syncVisibility = () -> {
+            int mode = store.analogLayout() ? 1 : (store.bigClockLayout() ? 2 : (store.compactClockLayout() ? 3 : 0));
+            digitalOptions.setVisibility(mode == 0 ? View.VISIBLE : View.GONE);
+            analogOptions.setVisibility(mode == 1 ? View.VISIBLE : View.GONE);
+            bigClockOptions.setVisibility(mode == 2 ? View.VISIBLE : View.GONE);
+            compactOptions.setVisibility(mode == 3 ? View.VISIBLE : View.GONE);
+            depthOptions.setVisibility(mode == 0 || mode == 2 ? View.VISIBLE : View.GONE);
         };
-        digital.setOnClickListener(v -> {
-            if (!store.analogLayout()) return;
-            store.setAnalogLayout(false);
-            seg.select(0, true);
-            sync.run();
+        int initialMode = store.analogLayout() ? 1 : (store.bigClockLayout() ? 2 : (store.compactClockLayout() ? 3 : 0));
+        View seg = segmented(new String[]{
+                getString(R.string.layout_digital),
+                getString(R.string.layout_analog),
+                getString(R.string.layout_big_clock),
+                getString(R.string.layout_compact),
+        }, initialMode, mode -> {
+            if (mode == 0) {
+                store.setAnalogLayout(false);
+                store.setBigClockLayout(false);
+                store.setCompactClockLayout(false);
+            } else if (mode == 1) {
+                store.setAnalogLayout(true);
+            } else if (mode == 2) {
+                store.setBigClockLayout(true);
+            } else {
+                store.setCompactClockLayout(true);
+            }
+            syncVisibility.run();
         });
-        analog.setOnClickListener(v -> {
-            if (store.analogLayout()) return;
-            store.setAnalogLayout(true);
-            seg.select(1, true);
-            sync.run();
-        });
-        seg.select(store.analogLayout() ? 1 : 0, false);
-        sync.run();
+        c.addView(seg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        c.addView(digitalOptions);
+        c.addView(analogOptions);
+        c.addView(bigClockOptions);
+        c.addView(compactOptions);
+        c.addView(depthOptions);
+        syncVisibility.run();
         return c;
+    }
+
+    /** Four equal-sized visual preview cards for the HyperOS lock screen clock styles (no text captions). */
+    private View hyperStyleRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        int[] styleDescs = {
+                R.string.big_clock_style_stacked,
+                R.string.big_clock_style_tall,
+                R.string.big_clock_style_outline,
+                R.string.big_clock_style_poster,
+        };
+        Typeface neumatic = HyperBigClock.typefaceFromAssets(this, HyperBigClock.FONT_NEUMATIC_ID);
+        Typeface heading = HyperBigClock.typefaceFromAssets(this, HyperBigClock.FONT_HEADING_ID);
+        HyperBigClock.DateParts previewDate = HyperBigClock.previewDate();
+        HyperStyleTile[] tiles = new HyperStyleTile[styleDescs.length];
+        Runnable syncTiles = () -> {
+            int active = store.bigClockStyle();
+            for (int i = 0; i < tiles.length; i++) {
+                tiles[i].setSelectedStyle(i == active);
+            }
+        };
+        for (int i = 0; i < styleDescs.length; i++) {
+            final int styleIdx = i;
+            HyperStyleTile tile = new HyperStyleTile(this, styleIdx, neumatic, heading, previewDate);
+            tile.setContentDescription(getString(styleDescs[i]));
+            announceAs(tile, "android.widget.RadioButton", true);
+            pressMotion(tile);
+            tile.setOnClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK);
+                if (store.bigClockStyle() == styleIdx) return;
+                store.setBigClockStyle(styleIdx);
+                syncTiles.run();
+            });
+            tiles[i] = tile;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(108), 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            row.addView(tile, lp);
+        }
+        syncTiles.run();
+        return row;
+    }
+
+    private final class HyperStyleTile extends View {
+        private final int style;
+        private final Typeface neumatic, heading;
+        private final HyperBigClock.DateParts date;
+        private final HyperBigClock.Metrics metrics;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        private boolean selected;
+
+        HyperStyleTile(Context context, int style, Typeface neumatic, Typeface heading, HyperBigClock.DateParts date) {
+            super(context);
+            this.style = style;
+            this.neumatic = neumatic;
+            this.heading = heading;
+            this.date = date;
+            this.metrics = HyperBigClock.measure(style, 360, 520, true, neumatic, heading);
+            setClickable(true);
+            setFocusable(true);
+        }
+
+        void setSelectedStyle(boolean on) {
+            selected = on;
+            setSelected(on);
+            GradientDrawable bg = round(on ? sc.secondaryContainer : surfaceHigh, dp(10));
+            if (on) bg.setStroke(dp(2), sc.primary);
+            setBackground(ripple(bg, dp(10), sc.primary));
+            paint.setColor(on ? sc.onSecondaryContainer : MaterialYou.withAlpha(sc.onSurface, 200));
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float padX = dp(8), padY = dp(10);
+            float availW = Math.max(1f, w - 2f * padX);
+            float availH = Math.max(1f, h - 2f * padY);
+            float scale = Math.min(availW / metrics.width, availH / metrics.height);
+            float drawW = metrics.width * scale;
+            float drawH = metrics.height * scale;
+            int save = canvas.save();
+            canvas.translate((w - drawW) / 2f, (h - drawH) / 2f);
+            canvas.scale(scale, scale);
+            try {
+                HyperBigClock.drawStyle(canvas, null, paint, style, metrics, 0f, 0f, 10, 28, true, date,
+                        neumatic, heading, false, style == HyperBigClock.STYLE_OUTLINE, true,
+                        true, true, true, null, 1f, 0f);
+            } finally {
+                canvas.restoreToCount(save);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ date
@@ -279,36 +388,48 @@ public final class MainActivity extends Activity {
             store.setDateHidden(on);
             font.setVisibility(on ? View.GONE : View.VISIBLE);
         });
+        View hideLock = switchRow(getString(R.string.lock_icon_hide), store.lockIconHidden(),
+                store::setLockIconHidden);
+        ((LinearLayout.LayoutParams) hide.getLayoutParams()).topMargin = 0;
         font.setVisibility(store.dateHidden() ? View.GONE : View.VISIBLE);
         c.addView(hide);
         c.addView(font);
+        c.addView(hideLock);
         return c;
     }
 
-    /** A titled slider from min to max in steps; the value is saved when the finger lifts (or on each key press). */
+    /** A titled slider in a tonal card matching AniClock's sliderRow geometry. */
     private LinearLayout slider(String title, int min, int max, int step, int current, IntFunction<String> format,
             IntConsumer save) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(14), dp(16), dp(8));
+        box.setBackground(round(surfaceHigh, dp(10)));
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(dp(4), 0, dp(4), 0);
-        TextView label = text(title, 16, cText);
-        label.setTypeface(uiFont(600));
+        TextView label = text(title, 18, cText);
+        label.setTypeface(uiFont(500));
         top.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView value = text(format.apply(current), 16, cAccent);
-        value.setTypeface(uiFont(600));
+        TextView value = text(format.apply(current), 14, cAccent);
+        value.setTypeface(uiFont(700));
+        value.setPadding(dp(8), 0, 0, 0);
+        value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         top.addView(value);
         box.addView(top);
 
         SeekBar bar = new SeekBar(this);
         bar.setMax((max - min) / step);
         bar.setProgress(Math.round((current - min) / (float) step));
-        bar.setProgressTintList(ColorStateList.valueOf(cAccent));
-        bar.setThumbTintList(ColorStateList.valueOf(cAccent));
-        bar.setProgressBackgroundTintList(ColorStateList.valueOf(MaterialYou.lerp(cCard, cSub, 0.5f)));
+        bar.setProgressDrawable(sliderTrack());
+        bar.setThumb(new PixelSliderThumbDrawable(cAccent, getResources().getDisplayMetrics().density));
+        bar.setSplitTrack(false);
+        bar.setBackground(null);
+        bar.setMinHeight(dp(6));
+        bar.setMaxHeight(dp(6));
+        bar.setPadding(dp(12), 0, dp(12), 0);
+        bar.setThumbOffset(dp(20));
         bar.setContentDescription(title);
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             private boolean dragging;
@@ -331,42 +452,122 @@ public final class MainActivity extends Activity {
                 if (rebuildPending) main.post(rebuildTask);
             }
         });
-        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        blp.topMargin = dp(2);
+        box.addView(bar, blp);
         return box;
     }
 
-    /** A tappable row with a title and a switch at its end. */
+    private Drawable sliderTrack() {
+        GradientDrawable bg = round(surfaceHighest, dp(3));
+        GradientDrawable fg = round(cAccent, dp(3));
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{bg, new ClipDrawable(fg, Gravity.START, ClipDrawable.HORIZONTAL)});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
+    }
+
+    private View spaced(View view, int topDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(topDp);
+        view.setLayoutParams(params);
+        return view;
+    }
+
+    /** A tappable row matching AniClock's switchRow (72dp height, 18sp Medium title). */
     private View switchRow(String title, boolean checked, PixelSwitch.Listener listener) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(dp(56));
-        row.setPadding(dp(14), dp(4), dp(8), dp(4));
+        row.setMinimumHeight(dp(72));
+        row.setPadding(dp(16), dp(8), dp(12), dp(8));
         row.setBackground(ripple(round(surfaceHigh, dp(10)), dp(10), cAccent));
-        TextView label = text(title, 16, cText);
-        label.setTypeface(uiFont(600));
+        TextView label = text(title, 18, cText);
+        label.setTypeface(uiFont(500));
         row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         PixelSwitch sw = new PixelSwitch(this);
         sw.setColors(sc);
         sw.setChecked(checked, false);
         sw.setContentDescription(title);
         sw.setOnCheckedChangeListener(listener);
-        row.addView(sw, new LinearLayout.LayoutParams(dp(52), dp(48)));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        slp.leftMargin = dp(12);
+        row.addView(sw, slp);
         row.setOnClickListener(v -> sw.toggle());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
+        lp.topMargin = dp(8);
         row.setLayoutParams(lp);
         return row;
     }
 
-    private TextView segment(String label) {
-        TextView t = text(label, 15, cSub);
-        t.setTypeface(uiFont(600));
-        t.setGravity(Gravity.CENTER);
-        t.setSingleLine(true);
-        t.setEllipsize(TextUtils.TruncateAt.END);
-        return t;
+    /** Segmented control matching AniClock (48dp height, uniform auto-sized label font across all items). */
+    private View segmented(String[] labels, int selected, IntConsumer onSelect) {
+        PixelSegmentedControl row = new PixelSegmentedControl(this);
+        row.setColors(sc);
+        row.setBaselineAligned(false);
+        final TextView[] items = new TextView[labels.length];
+        for (int i = 0; i < labels.length; i++) {
+            final int index = i;
+            TextView t = text(labels[i], 14, cText);
+            t.setGravity(Gravity.CENTER);
+            t.setMinHeight(dp(48));
+            t.setPadding(dp(4), 0, dp(4), 0);
+            t.setLetterSpacing(-0.01f);
+            t.setIncludeFontPadding(false);
+            t.setMaxLines(1);
+            t.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, TypedValue.COMPLEX_UNIT_SP);
+            announceAs(t, "android.widget.RadioButton", true);
+            t.setOnClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK);
+                row.select(index, true);
+                paintSegmentLabels(items, index);
+                onSelect.accept(index);
+            });
+            items[i] = t;
+            row.addView(t, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        }
+        row.select(selected, false);
+        paintSegmentLabels(items, selected);
+        row.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l == or - ol) return;
+            float min = Float.MAX_VALUE;
+            for (TextView it : items) min = Math.min(min, it.getTextSize());
+            for (TextView it : items) {
+                if (Math.abs(it.getTextSize() - min) < 0.5f) continue;
+                final float size = min;
+                it.post(() -> {
+                    it.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE);
+                    it.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
+                });
+            }
+        });
+        return row;
+    }
+
+    private void paintSegmentLabels(TextView[] items, int selected) {
+        for (int i = 0; i < items.length; i++) {
+            boolean on = i == selected;
+            items[i].setBackground(ripple(round(Color.TRANSPARENT, dp(100)), dp(100),
+                    on ? sc.onSecondaryContainer : cAccent));
+            items[i].setTextColor(on ? sc.onSecondaryContainer : cText);
+            items[i].setTypeface(uiFont(on ? 700 : 500));
+            items[i].setSelected(on);
+        }
+    }
+
+    private static void announceAs(View v, String className, boolean checkable) {
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(className);
+                if (checkable) {
+                    info.setCheckable(true);
+                    info.setChecked(host.isSelected());
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------------ status
@@ -382,6 +583,8 @@ public final class MainActivity extends Activity {
         statusIcon = text("", 24, sc.onPrimary);
         statusIcon.setTypeface(uiFont(700));
         statusIcon.setGravity(Gravity.CENTER);
+        statusIcon.setIncludeFontPadding(false);
+        statusIcon.setPadding(0, 0, 0, 0);
         statusIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         GradientDrawable dot = new GradientDrawable();
         dot.setShape(GradientDrawable.OVAL);
@@ -416,7 +619,7 @@ public final class MainActivity extends Activity {
         dot.setColor(iconBg);
         statusIcon.setBackground(dot);
         statusIcon.setTextColor(iconFg);
-        statusIcon.setText(seen ? "✓" : "!");
+        statusIcon.setText(seen ? "\u2713" : "!");
         statusTitle.setText(seen ? R.string.status_ok : R.string.status_unknown);
     }
 
@@ -475,7 +678,7 @@ public final class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(dp(72));
-        row.setPadding(dp(14), dp(8), dp(12), dp(8));
+        row.setPadding(dp(16), dp(8), dp(12), dp(8));
         row.setBackground(ripple(round(surfaceHigh, dp(10)), dp(10), cAccent));
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -489,8 +692,10 @@ public final class MainActivity extends Activity {
         sample.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         preview(s, sample);
         row.addView(sample, new LinearLayout.LayoutParams(dp(74), ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView name = text(s.name, 15, cText);
-        name.setTypeface(uiFont(600));
+        TextView name = text(s.name, 18, cText);
+        name.setTypeface(uiFont(500));
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
         name.setPadding(dp(8), 0, dp(8), 0);
         row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -515,7 +720,9 @@ public final class MainActivity extends Activity {
             categorySwitch.setChecked(any, true);
         });
         categorySwitches.add(sw);
-        row.addView(sw, new LinearLayout.LayoutParams(dp(52), dp(48)));
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(52), dp(48));
+        swLp.leftMargin = dp(12);
+        row.addView(sw, swLp);
         row.setOnClickListener(v -> sw.toggle());
         return row;
     }
@@ -692,9 +899,9 @@ public final class MainActivity extends Activity {
     }
 
     private TextView header(String s) {
-        TextView t = text(s, WINDOW_TITLE_SP, cText);
-        t.setTypeface(uiFont(700));
-        t.setPadding(dp(4), dp(4), dp(4), dp(12));
+        TextView t = text(s, WINDOW_TITLE_SP, cAccent);
+        t.setTypeface(uiFont(600));
+        t.setPadding(dp(4), 0, dp(4), dp(8));
         t.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE);
         t.setMaxLines(2);
         t.setAccessibilityHeading(true);

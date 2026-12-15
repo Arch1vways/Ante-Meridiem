@@ -8,8 +8,8 @@ android {
         applicationId 'arch1.dev.antemeridiem'
         minSdk 31
         targetSdk 35
-        versionCode 31
-        versionName '1.1'
+        versionCode 32
+        versionName '1.2'
     }
     buildFeatures { buildConfig true }
     // Fonts are stored uncompressed: the hooks copy them out of the APK, the app maps them directly.

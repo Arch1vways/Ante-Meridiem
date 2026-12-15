@@ -26,8 +26,8 @@ public class BuiltinFontsTest {
             assertTrue("missing " + s.asset, asset(s).isFile());
             assertTrue(s.id, asset(s).length() < 2 * 1024 * 1024);
         }
-        assertEquals(59, BuiltinFonts.ALL.size());
-        assertEquals(24, BuiltinFonts.ALL.stream().filter(s -> BuiltinFonts.SAMSUNG.equals(s.category)).count());
+        assertEquals(63, BuiltinFonts.ALL.size());
+        assertEquals(26, BuiltinFonts.ALL.stream().filter(s -> BuiltinFonts.SAMSUNG.equals(s.category)).count());
     }
 
     @Test public void removedDuplicatesResolveToSurvivors() {

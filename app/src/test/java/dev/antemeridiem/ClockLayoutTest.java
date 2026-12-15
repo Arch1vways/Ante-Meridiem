@@ -1,14 +1,20 @@
 package dev.antemeridiem;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
+import android.appwidget.AppWidgetHostView;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.Looper;
+import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.Arrays;
@@ -197,6 +203,93 @@ public class ClockLayoutTest {
         assertEquals(writes, date.writes);
     }
 
+    @Test public void isAodViewDetectsNightPearlAndAodSubtrees() {
+        View aodView = new FakeAodKeyguardContainer(activity);
+        View normalView = new View(activity);
+        assertTrue(ClockLayout.isAodView(aodView));
+        assertFalse(ClockLayout.isAodView(normalView));
+    }
+
+    @Test public void trimAodTimeRectStripsWidgetsBelowS3Clock() {
+        TextView hour = text("10", Typeface.SANS_SERIF);
+        hour.layout(0, 100, 300, 320);
+        TextView minute = text("08", Typeface.SANS_SERIF);
+        minute.layout(0, 320, 300, 540);
+        FakeS3Component s3 = new FakeS3Component(hour, minute, 0.97f);
+
+        // S3 reports timeView.height - hour.top = 740px (clock block 440px + 300px widgets) scaled by 0.97.
+        android.graphics.Rect reported = new android.graphics.Rect(100, 200, 400, 200 + Math.round(740 * 0.97f));
+        android.graphics.Rect trimmed = AdaptiveClock.trimAodTimeRect(reported, s3);
+        assertNotNull(trimmed);
+        assertEquals(200 + Math.round(440 * 0.97f), trimmed.bottom);
+    }
+
+    @Test public void adaptiveDigitalClockPushesOriginOs7WidgetContainerWithTranslatedCells() throws Exception {
+        KeyguardOsView host = new KeyguardOsView(activity);
+        activity.setContentView(host);
+        Typeface adaptiveTf = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+
+        Component c = new Component();
+        c.container = new LinearLayout(activity);
+        c.container.setOrientation(LinearLayout.VERTICAL);
+        c.hourView = text("10:08", adaptiveTf);
+        c.hourView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 86f);
+        c.dateView = text("Friday", Typeface.SANS_SERIF);
+        c.container.addView(c.dateView);
+        c.container.addView(c.hourView);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = 40;
+        clp.topMargin = 100;
+        host.addView(c.container, clp);
+
+        // OriginOS 7 WidgetContainer has height=70 at top=0 with inner blurLayer translated down into the clock's bottom.
+        WidgetContainer wrapper = new WidgetContainer(activity);
+        wrapper.setClipChildren(false);
+        FrameLayout blurLayer = new FrameLayout(activity);
+        AppWidgetHostView cell = new AppWidgetHostView(activity);
+        blurLayer.addView(cell, new FrameLayout.LayoutParams(160, 80));
+        blurLayer.setTranslationY(180f);
+        wrapper.addView(blurLayer, new FrameLayout.LayoutParams(160, 80));
+        host.addView(wrapper, new FrameLayout.LayoutParams(360, 70));
+
+        host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY));
+        host.layout(0, 0, 360, 800);
+
+        java.lang.reflect.Field activeField = AdaptiveClock.class.getDeclaredField("active");
+        activeField.setAccessible(true);
+        boolean prevActive = activeField.getBoolean(null);
+        try {
+            // Activate AdaptiveClock on c.hourView (scaled 1.5x -> large digits reaching past y=180).
+            AdaptiveClock.rememberTypeface(adaptiveTf, AdaptiveClock.KEY_HOZT, 400);
+            ClockLayout.component(c);
+            ClockLayout.applyNow();
+            host.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY));
+            host.layout(0, 0, 360, 800);
+            host.getViewTreeObserver().dispatchOnPreDraw();
+
+            float widgetVisualTop = wrapper.getY() + blurLayer.getY() + cell.getY();
+            assertTrue("OriginOS 7 WidgetContainer must be pushed down via translationY (got "
+                    + wrapper.getTranslationY() + ", hourSize=" + c.hourView.getTextSize()
+                    + ", hourTop=" + (c.container.getTop() + c.hourView.getTop())
+                    + ", hourBottom=" + (c.container.getTop() + c.hourView.getBottom())
+                    + ", widgetTop=" + widgetVisualTop + ")",
+                    wrapper.getTranslationY() > 0f);
+            assertTrue("Widget visual top (" + widgetVisualTop + ") must be pushed cleanly below 180",
+                    widgetVisualTop > 200f);
+
+            // Simulate widget placed far below clock: must NOT be pulled upward toward the clock!
+            blurLayer.setTranslationY(500f);
+            host.getViewTreeObserver().dispatchOnPreDraw();
+            assertEquals("Widget far below clock stays at natural position", 0f, wrapper.getTranslationY(), 0.01f);
+        } finally {
+            activeField.setBoolean(null, prevActive);
+            ClockLayout.applyNow();
+        }
+    }
+
     private Component addComponent(Typeface clockFont) {
         Component c = new Component();
         c.container = new LinearLayout(activity);
@@ -233,5 +326,32 @@ public class ClockLayoutTest {
             writes++;
             super.setTypeface(typeface);
         }
+    }
+
+    private static final class FakeAodKeyguardContainer extends View {
+        FakeAodKeyguardContainer(Activity activity) { super(activity); }
+    }
+
+    private static final class KeyguardOsView extends FrameLayout {
+        KeyguardOsView(Activity activity) { super(activity); }
+    }
+
+    private static final class WidgetContainer extends FrameLayout {
+        WidgetContainer(Activity activity) { super(activity); }
+    }
+
+    public static final class FakeS3Component {
+        private final TextView hourView, minuteView;
+        private final float scale;
+
+        FakeS3Component(TextView hourView, TextView minuteView, float scale) {
+            this.hourView = hourView;
+            this.minuteView = minuteView;
+            this.scale = scale;
+        }
+
+        public TextView getHourView() { return hourView; }
+        public TextView getMinuteView() { return minuteView; }
+        public float getAodScaleFactor() { return scale; }
     }
 }

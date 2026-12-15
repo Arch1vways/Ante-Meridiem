@@ -2,6 +2,7 @@ package dev.antemeridiem;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
 import android.util.Log;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,7 +47,31 @@ public final class HookEntry extends XposedModule {
             PluginHooks.watchClassLoading();
         }
         // System UI and Themes load the plugin APK as a package of its own: its class loader arrives here directly.
+        if (THEMES.equals(param.getPackageName())) {
+            DepthEffectHook.installTheme(param.getClassLoader());
+            watchThemePlugin(param.getClassLoader());
+        }
         PluginHooks.tryLoader(param.getClassLoader());
+    }
+
+    private static void watchThemePlugin(ClassLoader loader) {
+        try {
+            Class<?> factory = Class.forName("e4.f", false, loader);
+            Method getLoader = factory.getDeclaredMethod("a", factory, ApplicationInfo.class);
+            if (getLoader.getReturnType() != ClassLoader.class) return;
+            intercept(getLoader, chain -> {
+                Object result = chain.proceed();
+                if (result instanceof ClassLoader plugin && chain.getArg(1) instanceof ApplicationInfo info
+                        && PLUGIN.equals(info.packageName)) {
+                    PluginHooks.tryLoader(plugin);
+                }
+                return result;
+            });
+        } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+            // The class-loading watcher also handles firmware with a different Themes factory.
+        } catch (Throwable t) {
+            log("Themes plugin loader", t);
+        }
     }
 
     /** The hooked process' application, or null very early during start-up. */
