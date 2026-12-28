@@ -74,12 +74,20 @@ public final class HookEntry extends XposedModule {
         }
     }
 
+    private static volatile Context cachedAppContext;
+
     /** The hooked process' application, or null very early during start-up. */
     @SuppressLint({"PrivateApi", "DiscouragedPrivateApi"})
     static Context appContext() {
+        Context c = cachedAppContext;
+        if (c != null) return c;
         try {
             Object app = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
-            return app instanceof Context ? (Context) app : null;
+            if (app instanceof Context) {
+                cachedAppContext = (Context) app;
+                return cachedAppContext;
+            }
+            return null;
         } catch (Throwable t) {
             return null;
         }

@@ -64,12 +64,18 @@ final class ClockLayout {
     private static final Map<Object, Float> DOF_AOD_BG_ALPHA = new WeakHashMap<>();
     private static final Map<TextView, Float> FORCED_DIGITAL_DOF_ALPHA = new WeakHashMap<>();
     private static final Map<View, WeakReference<View>> AOD_BG_TOP_CACHE = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> TOOLS_VIEW_CACHE = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> WIDGET_CARD_CACHE = new WeakHashMap<>();
+    private static final Map<View, List<WeakReference<View>>> HOST_WIDGETS_CACHE = new WeakHashMap<>();
+    private static final WeakReference<View> NO_VIEW_REF = new WeakReference<>(null);
+    private static final long GLOBAL_LAYOUT_RESCAN_THROTTLE_MS = 350L;
     private static final Map<View, Watcher> WATCHERS = new WeakHashMap<>();
     private static final Map<TextView, FontState> FONTS = new WeakHashMap<>();
     private static final Map<TextView, SizeState> CLOCK_SIZES = new WeakHashMap<>();
     private static final Map<TextView, float[]> BIG_CLOCK_SHIFT = new WeakHashMap<>();
     private static final Map<View, float[]> BIG_CLOCK_WIDGET_SHIFT = new WeakHashMap<>();
     private static final Map<View, float[]> DIGITAL_WIDGET_SHIFT = new WeakHashMap<>();
+    private static final Map<View, NativeBlurState> NATIVE_BLUR_STATE = new WeakHashMap<>();
     private static final Map<View, float[]> BIG_CLOCK_TIMEVIEW_TRANSFORM = new WeakHashMap<>();
     private static final Map<ViewGroup, boolean[]> BIG_CLOCK_CLIP = new WeakHashMap<>();
     private static final Map<View, int[]> BIG_CLOCK_MARGINS = new WeakHashMap<>();
@@ -303,14 +309,20 @@ final class ClockLayout {
         }
         List<View> dates = new ArrayList<>();
         View scope = first != null ? first : anchor;
+        boolean preserveInfoWidget = !HyperBigClock.enabled && !CompactClock.enabled;
         for (View d : knownDates) {
-            if (d.getRootView() != root || skip.contains(d) || holders.contains(d) || !seen.add(d)) continue;
-            dates.add(d);
+            if (d.getRootView() != root || skip.contains(d) || holders.contains(d)) continue;
             scope = commonAncestor(scope, d);
+            // OriginOS 7 puts InfoWidgetContainer (CountDownWidget etc.) inside dateGroup:
+            // on normal/analog/adaptive clocks keep dateGroup visible and hide only date TextViews;
+            // on HyperOS Big Clock / Compact Clock hide the whole stock header including countdown.
+            if (preserveInfoWidget && containsInfoWidget(d)) continue;
+            if (!seen.add(d)) continue;
+            dates.add(d);
         }
         if (aodScope != null) scope = aodScope;
         else if (first != null && (dates.isEmpty() || scope == root)) scope = pluginTop(first, root);
-        scan(scope, skip, holders, dates, seen, 0);
+        scan(scope, skip, holders, dates, seen, 0, preserveInfoWidget);
         Frame frame = frames.get(root);
         if (frame == null) {
             frame = new Frame(root);
@@ -365,19 +377,46 @@ final class ClockLayout {
         return best;
     }
 
-    private static void scan(View v, Set<View> clocks, Set<View> holders, List<View> dates, Set<View> seen, int depth) {
+    private static void scan(View v, Set<View> clocks, Set<View> holders, List<View> dates, Set<View> seen, int depth,
+            boolean preserveInfoWidget) {
         if (v == null || depth > 48 || clocks.contains(v) || v.getVisibility() == View.GONE) return;
         if (!holders.contains(v)) {
-            if (isWidget(v)) return;
-            if (isDate(v)) {
+            if (isNotificationSubtree(v) || isWidget(v)) return;
+            if (isDate(v) && (!preserveInfoWidget || !containsInfoWidget(v))) {
                 if (seen.add(v)) dates.add(v);
                 return;
             }
         }
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
-            for (int i = 0; i < group.getChildCount(); i++) scan(group.getChildAt(i), clocks, holders, dates, seen, depth + 1);
+            for (int i = 0; i < group.getChildCount(); i++) {
+                scan(group.getChildAt(i), clocks, holders, dates, seen, depth + 1, preserveInfoWidget);
+            }
         }
+    }
+
+    /** True when {@code v} is a container holding OriginOS's above-clock {@code InfoWidgetContainer} (e.g. CountDownWidget). */
+    static boolean containsInfoWidget(View v) {
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup g = (ViewGroup) v;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View child = g.getChildAt(i);
+            if ("InfoWidgetContainer".equals(child.getClass().getSimpleName())
+                    || "info".equals(entryName(child))) {
+                return true;
+            }
+            if (containsInfoWidget(child)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isInsideDateContainer(View v) {
+        for (View cur = parent(v); cur != null; cur = parent(cur)) {
+            if (isDate(cur)) return true;
+            String id = entryName(cur);
+            if ("date_group".equals(id) || "dateGroup".equals(id)) return true;
+        }
+        return false;
     }
 
     private static void collectTexts(View v, List<WeakReference<TextView>> out, int depth) {
@@ -418,6 +457,9 @@ final class ClockLayout {
         final List<WeakReference<View>> knownDates = new ArrayList<>();
         final List<WeakReference<View>> widgets = new ArrayList<>();
         boolean widgetsDirty = true;
+        boolean clutterDirty = true;
+        boolean lockIconsDirty = true;
+        boolean dofBoundsDirty = true;
 
         Frame(View root) {
             this.root = new WeakReference<>(root);
@@ -459,6 +501,7 @@ final class ClockLayout {
         final WeakReference<ViewTreeObserver> observer;
         Frame frame;
         boolean dirty;
+        long lastRescanMs;
 
         Watcher(View root, ViewTreeObserver observer, Frame frame) {
             this.root = new WeakReference<>(root);
@@ -468,13 +511,40 @@ final class ClockLayout {
 
         @Override public void onGlobalLayout() {
             dirty = true;
-            if (frame != null) frame.widgetsDirty = true;
+            if (frame != null) {
+                frame.widgetsDirty = true;
+                frame.clutterDirty = true;
+                frame.lockIconsDirty = true;
+                frame.dofBoundsDirty = true;
+            }
+            // Keep AOD_BG_TOP_CACHE / TOOLS_VIEW_CACHE valid while cached views stay attached;
+            // only clear negative NO_VIEW_REF entries on throttled rescans so notification scrolls
+            // never trigger full view-tree walks at 120Hz.
         }
 
         @Override public boolean onPreDraw() {
             try {
-                if (dirty) applyAll();
-                else enforce(frame);
+                if (dirty) {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (lastRescanMs == 0L || now - lastRescanMs >= GLOBAL_LAYOUT_RESCAN_THROTTLE_MS) {
+                        lastRescanMs = now == 0L ? 1L : now;
+                        View r = root.get();
+                        if (r != null && AOD_BG_TOP_CACHE.get(r) == NO_VIEW_REF) AOD_BG_TOP_CACHE.remove(r);
+                        HOST_WIDGETS_CACHE.clear();
+                        applyAll();
+                    } else {
+                        // Throttle rapid notification-scroll layout storms; keep O(1) per-frame enforcement.
+                        if (frame != null) {
+                            frame.widgetsDirty = false;
+                            frame.clutterDirty = false;
+                            frame.lockIconsDirty = false;
+                            frame.dofBoundsDirty = false;
+                        }
+                        enforce(frame);
+                    }
+                } else {
+                    enforce(frame);
+                }
             } catch (Throwable t) { HookEntry.log("date guard", t); }
             return true;
         }
@@ -548,7 +618,9 @@ final class ClockLayout {
             }
         }
         View root = frame.root.get();
-        boolean isAod = AOD_ROOTS.contains(root) || AdaptiveClock.isInAodMode(root != null ? root.getRootView() : null);
+        View decorRoot = root != null ? root.getRootView() : null;
+        boolean isAod = AOD_ROOTS.contains(root) || AdaptiveClock.isInAodMode(decorRoot);
+        boolean freezeLegacyWidgets = isAod || AdaptiveClock.isWidgetPushFrozen(decorRoot);
         if (analogNow) {
             releaseAllClockGapPushed();
             for (WeakReference<TextView> ref : frame.clocks) {
@@ -560,13 +632,15 @@ final class ClockLayout {
             }
             if (HyperBigClock.enabled || CompactClock.enabled) {
                 try {
-                    if (isAod) holdFullscreenWidgetPositions(root);
-                    applyBigClockFullscreen(frame, isAod);
+                    boolean aodAnimNow = HyperBigClock.enabled && HyperBigClock.isAodAnimating();
+                    if (freezeLegacyWidgets || aodAnimNow) holdFullscreenWidgetPositions(root);
+                    applyBigClockFullscreen(frame, isAod, freezeLegacyWidgets);
                 } catch (Throwable t) { HookEntry.log("big clock layout", t); }
             } else {
                 releaseBigClock();
+                if (freezeLegacyWidgets) holdDigitalWidgetPositions(root);
                 if (!isAod) {
-                    try { updateAnalogWidgetPush(frame); } catch (Throwable t) { HookEntry.log("analog widget push", t); }
+                    try { updateAnalogWidgetPush(frame, freezeLegacyWidgets); } catch (Throwable t) { HookEntry.log("analog widget push", t); }
                 }
             }
         } else {
@@ -601,17 +675,22 @@ final class ClockLayout {
             }
             if (AOD_ROOTS.contains(root) || (!scaleActive && !AdaptiveClock.isActive())) {
                 releaseFramePushed(frame);
-            } else if (isAod) {
-                holdDigitalWidgetPositions(root);
             } else {
-                try { updateDigitalWidgetPush(frame); } catch (Throwable t) { HookEntry.log("digital widget push", t); }
+                if (freezeLegacyWidgets) holdDigitalWidgetPositions(root);
+                if (!isAod) {
+                    try { updateDigitalWidgetPush(frame, freezeLegacyWidgets); } catch (Throwable t) { HookEntry.log("digital widget push", t); }
+                }
             }
         }
         boolean aodAnim = HyperBigClock.enabled && HyperBigClock.isAodAnimating();
         if (lockIconHidden && root != null && root.isAttachedToWindow() && !AOD_ROOTS.contains(root)) {
             try {
-                if (!aodAnim || LOCK_ICON_VIEWS.isEmpty()) hideLockIcons(root, 0);
-                else enforceLockIconsHidden();
+                if (!aodAnim && (frame.lockIconsDirty || LOCK_ICON_VIEWS.isEmpty())) {
+                    frame.lockIconsDirty = false;
+                    hideLockIcons(root, 0);
+                } else {
+                    enforceLockIconsHidden();
+                }
             } catch (Throwable t) { HookEntry.log("hide lock icon", t); }
         } else if (!lockIconHidden && (!LOCK_ICON_HIDDEN.isEmpty() || !LOCK_ICON_VIEWS.isEmpty())) {
             releaseLockIconHidden();
@@ -621,7 +700,8 @@ final class ClockLayout {
         } catch (Throwable t) {
             HookEntry.log("cutout front layer", t);
         }
-        if (!isAod && !aodAnim && root != null && root.isAttachedToWindow()) {
+        if (!isAod && !aodAnim && frame.dofBoundsDirty && root != null && root.isAttachedToWindow()) {
+            frame.dofBoundsDirty = false;
             try { reportLiveClockBounds(frame); } catch (Throwable t) { HookEntry.log("dof clock bounds", t); }
         }
     }
@@ -792,6 +872,7 @@ final class ClockLayout {
                 && isScreenAwakeAndInteractive(frameRoot)) {
             effectiveAod = false;
             AdaptiveClock.inAod = false;
+            AdaptiveClock.goingToSleep = false;
             HyperBigClockHook.onAodChanged(false);
         }
         boolean frontActive = !AnalogClock.analog && !CompactClock.enabled
@@ -1097,10 +1178,14 @@ final class ClockLayout {
     static float aodBlackBgAlpha(View root) {
         if (root == null || !root.isAttachedToWindow()) return 0f;
         WeakReference<View> cachedRef = AOD_BG_TOP_CACHE.get(root);
-        View bg = cachedRef != null ? cachedRef.get() : null;
+        View bg;
+        if (cachedRef == NO_VIEW_REF) {
+            return 0f;
+        }
+        bg = cachedRef != null ? cachedRef.get() : null;
         if (bg == null || !bg.isAttachedToWindow() || bg.getRootView() != root.getRootView()) {
             bg = findNamedDescendant(root, "aod_root_view_bg_top", 0);
-            AOD_BG_TOP_CACHE.put(root, bg != null ? new WeakReference<>(bg) : null);
+            AOD_BG_TOP_CACHE.put(root, bg != null ? new WeakReference<>(bg) : NO_VIEW_REF);
         }
         if (bg == null || !bg.isAttachedToWindow() || bg.getVisibility() != View.VISIBLE) return 0f;
         return Math.max(0f, Math.min(1f, bg.getAlpha()));
@@ -1122,6 +1207,7 @@ final class ClockLayout {
     private static View findNamedDescendant(View v, String entry, int depth) {
         if (v == null || depth > 18) return null;
         if (entry.equals(entryName(v))) return v;
+        if (depth > 0 && isNotificationSubtree(v)) return null;
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
@@ -1130,6 +1216,24 @@ final class ClockLayout {
             }
         }
         return null;
+    }
+
+    /** Fast check to prune notification list/row subtrees without pruning NotificationShadeWindowView / NotificationPanelView. */
+    static boolean isNotificationSubtree(View v) {
+        if (v == null) return false;
+        String simple = v.getClass().getSimpleName();
+        if ("NotificationStackScrollLayout".equals(simple)
+                || "ExpandableNotificationRow".equals(simple)
+                || "ActivatableNotificationView".equals(simple)
+                || simple.contains("NotificationStack")
+                || simple.contains("NotificationRow")
+                || simple.contains("NotificationList")) {
+            return true;
+        }
+        String entry = entryName(v);
+        return "notification_stack_scroller".equals(entry)
+                || "notification_container_parent".equals(entry)
+                || "notification_panel_list".equals(entry);
     }
 
     private static final class SizeState {
@@ -1484,15 +1588,16 @@ final class ClockLayout {
         return true;
     }
 
-    private static void updateDigitalWidgetPush(Frame frame) {
-        updateWidgetPush(frame, false, false, AdaptiveClock.isActive() ? ADAPTIVE_WIDGET_GAP_DP : WIDGET_GAP_DP);
+    private static void updateDigitalWidgetPush(Frame frame, boolean freezeLegacyWidgets) {
+        updateWidgetPush(frame, false, false, AdaptiveClock.isActive() ? ADAPTIVE_WIDGET_GAP_DP : WIDGET_GAP_DP, freezeLegacyWidgets);
     }
 
-    private static void updateAnalogWidgetPush(Frame frame) {
-        updateWidgetPush(frame, true, false, ANALOG_WIDGET_GAP_DP);
+    private static void updateAnalogWidgetPush(Frame frame, boolean freezeLegacyWidgets) {
+        updateWidgetPush(frame, true, false, ANALOG_WIDGET_GAP_DP, freezeLegacyWidgets);
     }
 
-    private static void updateWidgetPush(Frame frame, boolean analogMode, boolean fullscreen, float gapDp) {
+    private static void updateWidgetPush(Frame frame, boolean analogMode, boolean fullscreen, float gapDp,
+            boolean freezeLegacyWidgets) {
         View root = frame.root.get();
         if (root == null || !root.isAttachedToWindow()) return;
         List<WeakReference<TextView>> sources = frame.primary.isEmpty() ? frame.clocks : frame.primary;
@@ -1507,7 +1612,9 @@ final class ClockLayout {
         if (firstPrimary == null || firstPrimary.isLayoutRequested()) return;
         View host = keyguardHost(firstPrimary, root);
         RectF clockBounds = null;
+        RectF clockRestBounds = null;
         RectF tmp = new RectF();
+        RectF restTmp = new RectF();
         for (WeakReference<TextView> ref : sources) {
             TextView c = ref.get();
             if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE || c.getWidth() <= 0) continue;
@@ -1525,11 +1632,20 @@ final class ClockLayout {
                 textInkBox(c, tmp);
                 tmp.bottom += AdaptiveClock.extraStretchBottomPx(c);
             }
-            if (!mapToRoot(host, c, tmp, false)) continue;
-            if (clockBounds == null) clockBounds = new RectF(tmp);
-            else clockBounds.union(tmp);
+            restTmp.set(tmp);
+            if (mapToRoot(host, c, tmp, false)) {
+                if (clockBounds == null) clockBounds = new RectF(tmp);
+                else clockBounds.union(tmp);
+            }
+            if (fullscreen) {
+                clockRestBounds = clockBounds;
+            } else if (mapToRootLayoutOnly(host, c, restTmp)) {
+                if (clockRestBounds == null) clockRestBounds = new RectF(restTmp);
+                else clockRestBounds.union(restTmp);
+            }
         }
         if (clockBounds == null || clockBounds.height() <= 0f) return;
+        if (clockRestBounds == null || clockRestBounds.height() <= 0f) clockRestBounds = clockBounds;
         float density = host.getResources().getDisplayMetrics().density;
         if (!fullscreen && (frame.widgetsDirty || frame.widgets.isEmpty())) {
             if (host.isLayoutRequested()) return;
@@ -1547,25 +1663,33 @@ final class ClockLayout {
                 for (ViewParent p = d.getParent(); p instanceof View; p = p.getParent()) holders.add((View) p);
             }
             List<View> found = new ArrayList<>();
-            findBelow(host, host, 0, clockBounds, skip, holders, found, density, tmp);
+            findBelow(host, host, 0, clockRestBounds, skip, holders, found, density, tmp);
             trackWidgets(frame, host, found);
         }
         if (frame.widgets.isEmpty()) return;
         float contentBottom = clockBounds.bottom;
+        float contentRestBottom = clockRestBounds.bottom;
         if (!dateHidden && !fullscreen) {
             for (WeakReference<View> ref : frame.knownDates) {
                 View d = ref.get();
                 if (d == null || !d.isAttachedToWindow() || d.getVisibility() != View.VISIBLE || d.getAlpha() <= 0.01f) continue;
                 if (d instanceof TextView) textInkBox((TextView) d, tmp);
                 else tmp.set(0f, 0f, d.getWidth(), d.getHeight());
+                restTmp.set(tmp);
                 if (mapToRoot(host, d, tmp, true) && tmp.bottom > clockBounds.top) {
                     contentBottom = Math.max(contentBottom, tmp.bottom);
+                }
+                if (mapToRootLayoutOnly(host, d, restTmp) && restTmp.bottom > clockRestBounds.top) {
+                    contentRestBottom = Math.max(contentRestBottom, restTmp.bottom);
                 }
             }
         }
         float needed = Float.NEGATIVE_INFINITY, gap = gapDp * density;
         float maxWidgetBottom = maxWidgetBottomInHost(host, gap);
+        float minTop = clockBounds.top + Math.min(clockBounds.height() * 0.25f, 36f * density)
+                - PUSH_TOLERANCE_DP * density;
         RectF cellBounds = new RectF();
+        float[] baseOffset = new float[1];
         boolean anyMarginWidgets = false;
         for (WeakReference<View> ref : frame.widgets) {
             View w = ref.get();
@@ -1574,7 +1698,44 @@ final class ClockLayout {
                     || w.isLayoutRequested()) {
                 continue;
             }
+            View nativeBlur = findNativeBlurContainer(w);
+            if (nativeBlur != null) {
+                if (isAboveClockInfoWidget(w, tmp, host, cellBounds, minTop)) {
+                    if (fullscreen) releaseFullscreenWidget(w);
+                    else releaseDigitalWidget(w);
+                    continue;
+                }
+                tmp.setEmpty();
+                if (!collectNativeBlurCardMetrics(w, nativeBlur, host, tmp, true, baseOffset)) continue;
+                if (fullscreen) {
+                    if (tmp.right > clockRestBounds.left && tmp.left < clockRestBounds.right
+                            && tmp.bottom > clockRestBounds.top) {
+                        float targetTop = Math.max(0f, Math.min(maxWidgetBottom - tmp.height(), contentRestBottom + gap));
+                        alignNativeBlurWidget(w, nativeBlur, baseOffset[0], targetTop, true);
+                    } else {
+                        releaseFullscreenWidget(w);
+                    }
+                } else {
+                    if (tmp.right > clockRestBounds.left && tmp.left < clockRestBounds.right
+                            && tmp.bottom > clockRestBounds.top && contentRestBottom + gap > tmp.top) {
+                        float targetTop = Math.max(tmp.top, Math.min(maxWidgetBottom - tmp.height(), contentRestBottom + gap));
+                        if (targetTop > tmp.top + 0.5f) {
+                            alignNativeBlurWidget(w, nativeBlur, baseOffset[0], targetTop, false);
+                        } else {
+                            releaseDigitalWidget(w);
+                        }
+                    } else {
+                        releaseDigitalWidget(w);
+                    }
+                }
+                continue;
+            }
+            if (freezeLegacyWidgets) continue;
             if (fullscreen) {
+                if (isAboveClockInfoWidget(w, tmp, host, cellBounds, minTop)) {
+                    releaseFullscreenWidget(w);
+                    continue;
+                }
                 tmp.setEmpty();
                 collectWidgetBounds(w, host, tmp, cellBounds);
                 if (tmp.isEmpty()) continue;
@@ -1586,6 +1747,10 @@ final class ClockLayout {
                     releaseFullscreenWidget(w);
                 }
             } else if (isFullscreenWidget(w, entryName(w))) {
+                if (isAboveClockInfoWidget(w, tmp, host, cellBounds, minTop)) {
+                    releaseDigitalWidget(w);
+                    continue;
+                }
                 tmp.setEmpty();
                 collectWidgetBounds(w, host, tmp, cellBounds);
                 if (tmp.isEmpty()) continue;
@@ -1603,7 +1768,7 @@ final class ClockLayout {
                 if (mapToRoot(host, w, tmp, true)) needed = Math.max(needed, contentBottom + gap - tmp.top);
             }
         }
-        if (fullscreen || !anyMarginWidgets) return;
+        if (fullscreen || freezeLegacyWidgets || !anyMarginWidgets) return;
         if (needed == Float.NEGATIVE_INFINITY) return;
         int shift = Math.max(0, Math.round(needed));
         for (WeakReference<View> ref : frame.widgets) {
@@ -1633,6 +1798,13 @@ final class ClockLayout {
                 releaseDigitalWidget(w);
             }
         }
+        for (Map.Entry<View, NativeBlurState> e : new ArrayList<>(NATIVE_BLUR_STATE.entrySet())) {
+            View w = e.getKey();
+            NativeBlurState st = e.getValue();
+            if (w != null && st != null && st.active && !found.contains(w) && isDescendant(host, w) && w.isShown()) {
+                releaseNativeBlurWidget(w, false);
+            }
+        }
         for (java.util.Iterator<Map.Entry<View, int[]>> it = PUSHED.entrySet().iterator(); it.hasNext(); ) {
             Map.Entry<View, int[]> e = it.next();
             View w = e.getKey();
@@ -1655,7 +1827,7 @@ final class ClockLayout {
     private static void findBelow(View root, View v, int depth, RectF clock, Set<View> skip, Set<View> holders,
             List<View> out, float density, RectF tmp) {
         if (v.getVisibility() != View.VISIBLE || depth > 40) return;
-        if (!holders.contains(v) && (v.getClass().getName().contains("Notification") || isDate(v) || isAodView(v))) return;
+        if (!holders.contains(v) && (isNotificationSubtree(v) || isDate(v) || isAodView(v))) return;
         if (skip.contains(v)) return;
         String id = entryName(v);
         if ("tools_view".equals(id) || "quick_tools_view".equals(id) || "time_container_deep".equals(id)) return;
@@ -1663,9 +1835,17 @@ final class ClockLayout {
             float h = root.getHeight();
             float minTop = clock.top + Math.min(clock.height() * 0.25f, 36f * density) - PUSH_TOLERANCE_DP * density;
             if (isFullscreenWidget(v, id)) {
+                if (isInsideDateContainer(v)) return;
                 tmp.setEmpty();
-                collectWidgetBounds(v, root, tmp, new RectF());
+                View nativeBlur = findNativeBlurContainer(v);
+                if (nativeBlur != null) {
+                    collectNativeBlurCardMetrics(v, nativeBlur, root, tmp, true, null);
+                } else {
+                    collectWidgetBounds(v, root, tmp, new RectF());
+                }
+                boolean infoWidget = isInfoWidget(v, id);
                 if (!tmp.isEmpty() && tmp.right > clock.left && tmp.left < clock.right
+                        && (!infoWidget || tmp.top >= minTop)
                         && tmp.bottom > clock.top && tmp.top < PUSH_MAX_TOP * h) {
                     out.add(v);
                 }
@@ -1770,6 +1950,244 @@ final class ClockLayout {
         return true;
     }
 
+    private static final class NativeBlurState {
+        int stockTopMargin;
+        int appliedTopMargin;
+        boolean fullscreen;
+        boolean active;
+    }
+
+    /**
+     * Called right after OriginOS 7's {@code WidgetContainer.updateUI} or
+     * {@code WidgetPreviewContainer.updateWidgetViewParams} writes {@code WidgetAlign.topAnchor} into
+     * {@code blurContainer.LayoutParams.topMargin}. Records the fresh stock anchor and immediately
+     * re-applies our active target margin before the next layout/draw frame (zero 1-frame flash).
+     */
+    static void onNativeWidgetContainerUpdated(View widget) {
+        if (widget == null) return;
+        View blur = findNativeBlurContainer(widget);
+        if (blur == null) return;
+        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) blur.getLayoutParams();
+        int freshStock = lp.topMargin;
+        NativeBlurState state = NATIVE_BLUR_STATE.get(widget);
+        if (state == null) {
+            state = new NativeBlurState();
+            state.stockTopMargin = freshStock;
+            state.appliedTopMargin = freshStock;
+            NATIVE_BLUR_STATE.put(widget, state);
+            if (AnalogClock.analog || HyperBigClock.enabled || CompactClock.enabled
+                    || digitalScale != DEFAULT_DIGITAL_SCALE || AdaptiveClock.isActive()) {
+                schedule();
+            }
+            return;
+        }
+        state.stockTopMargin = freshStock;
+        if (state.active) {
+            int reapply = state.fullscreen
+                    ? state.appliedTopMargin
+                    : Math.max(freshStock, state.appliedTopMargin);
+            if (lp.topMargin != reapply) {
+                lp.topMargin = reapply;
+                blur.setLayoutParams(lp);
+            }
+            syncNativeAuxiliaryMargins(widget, reapply);
+            state.appliedTopMargin = reapply;
+            schedule();
+        }
+    }
+
+    /**
+     * Returns OriginOS 7's native {@code WidgetBlurContainer} (or editor {@code previewWidgetBlurContainer})
+     * whose {@code LayoutParams.topMargin} is read by {@code WidgetStateAnimator.getBlurContainerTop()},
+     * or {@code null} for OriginOS 6 / legacy widget views.
+     */
+    static View findNativeBlurContainer(View widget) {
+        if (widget == null) return null;
+        View blur = viewField(widget, "blurContainer", View.class);
+        if (blur == null) blur = viewField(widget, "previewWidgetBlurContainer", View.class);
+        if (blur == null && widget instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) widget;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View child = g.getChildAt(i);
+                if (child != null && "WidgetBlurContainer".equals(child.getClass().getSimpleName())) {
+                    blur = child;
+                    break;
+                }
+            }
+        }
+        if (blur != null && blur.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            return blur;
+        }
+        return null;
+    }
+
+    private static void syncNativeAuxiliaryMargins(View widget, int topMargin) {
+        for (String name : new String[]{"fbeLayout", "previewFrameLayout", "widgetContainerStubRv"}) {
+            View aux = viewField(widget, name, View.class);
+            if (aux != null && aux.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) aux.getLayoutParams();
+                if (lp.topMargin != topMargin) {
+                    lp.topMargin = topMargin;
+                    aux.setLayoutParams(lp);
+                }
+            }
+        }
+    }
+
+    /**
+     * Measures the widget cards' rest-space bounds in {@code host} (ignoring transient
+     * {@code blurContainer.translationY/scaleY} animations) and optionally outputs
+     * {@code baseOffset[0] = widgetOriginY + widgetPaddingTop + innerCardTopInBlur}.
+     */
+    private static boolean collectNativeBlurCardMetrics(View widget, View blur, View host, RectF outRestInHost,
+            boolean useStockTop, float[] outBaseOffset) {
+        if (widget.getVisibility() != View.VISIBLE || widget.getWidth() <= 0 || widget.getHeight() <= 0) return false;
+        if (blur.getVisibility() != View.VISIBLE) return false;
+        ViewGroup.MarginLayoutParams blurLp = (ViewGroup.MarginLayoutParams) blur.getLayoutParams();
+        RectF localInBlur = new RectF();
+        RectF scratch = new RectF();
+        collectLocalAppWidgetBounds(blur, blur, localInBlur, scratch);
+        if (localInBlur.isEmpty()) {
+            if (blur.getWidth() <= 0 || blur.getHeight() <= 0) return false;
+            localInBlur.set(blur.getPaddingLeft(), blur.getPaddingTop(),
+                    blur.getWidth() - blur.getPaddingRight(), blur.getHeight() - blur.getPaddingBottom());
+            if (localInBlur.isEmpty()) localInBlur.set(0f, 0f, blur.getWidth(), blur.getHeight());
+        }
+        if (localInBlur.isEmpty()) return false;
+        float[] widgetOrigin = new float[2];
+        if (!layoutOffsetInAncestor(widget, host, widgetOrigin)) return false;
+        NativeBlurState state = NATIVE_BLUR_STATE.get(widget);
+        int topMargin = (useStockTop && state != null) ? state.stockTopMargin : blurLp.topMargin;
+        float blurLeft = blur.getLeft() != 0 ? blur.getLeft() : (widget.getPaddingLeft() + blurLp.leftMargin);
+        float baseY = widgetOrigin[1] + widget.getPaddingTop() + localInBlur.top;
+        float restTop = baseY + topMargin;
+        float restLeft = widgetOrigin[0] + blurLeft + localInBlur.left;
+        outRestInHost.set(restLeft, restTop, restLeft + localInBlur.width(), restTop + localInBlur.height());
+        if (outBaseOffset != null && outBaseOffset.length > 0) outBaseOffset[0] = baseY;
+        return !outRestInHost.isEmpty();
+    }
+
+    private static View cachedWidgetCard(View hostView) {
+        WeakReference<View> ref = WIDGET_CARD_CACHE.get(hostView);
+        if (ref == NO_VIEW_REF) return null;
+        View card = ref != null ? ref.get() : null;
+        if (card != null && card.isAttachedToWindow() && card.getRootView() == hostView.getRootView()) {
+            return card;
+        }
+        card = findNamedDescendant(hostView, "template_normal_view", 0);
+        WIDGET_CARD_CACHE.put(hostView, card != null ? new WeakReference<>(card) : NO_VIEW_REF);
+        return card;
+    }
+
+    private static void collectLocalAppWidgetBounds(View v, View ancestor, RectF out, RectF scratch) {
+        if (v.getVisibility() != View.VISIBLE || v.getWidth() <= 0 || v.getHeight() <= 0) return;
+        if (v instanceof AppWidgetHostView) {
+            View card = cachedWidgetCard(v);
+            if (card != null && card.isShown() && card.getWidth() > 0 && card.getHeight() > 0) {
+                scratch.set(0f, 0f, card.getWidth(), card.getHeight());
+            } else {
+                card = v;
+                scratch.set(v.getPaddingLeft(), v.getPaddingTop(),
+                        v.getWidth() - v.getPaddingRight(), v.getHeight() - v.getPaddingBottom());
+            }
+            if (!scratch.isEmpty() && mapToRootLayoutOnly(ancestor, card, scratch)) out.union(scratch);
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectLocalAppWidgetBounds(g.getChildAt(i), ancestor, out, scratch);
+            }
+        }
+    }
+
+    private static boolean layoutOffsetInAncestor(View v, View ancestor, float[] outXY) {
+        float x = 0f, y = 0f;
+        View cur = v;
+        while (cur != ancestor) {
+            x += cur.getLeft();
+            y += cur.getTop();
+            ViewParent p = cur.getParent();
+            if (!(p instanceof View)) return false;
+            View pv = (View) p;
+            x -= pv.getScrollX();
+            y -= pv.getScrollY();
+            cur = pv;
+        }
+        outXY[0] = x;
+        outXY[1] = y;
+        return true;
+    }
+
+    /** Maps {@code r} from {@code v} into {@code root} using pure layout offsets, ignoring transient view animations. */
+    private static boolean mapToRootLayoutOnly(View root, View v, RectF r) {
+        View cur = v;
+        while (cur != root) {
+            r.offset(cur.getLeft(), cur.getTop());
+            ViewParent p = cur.getParent();
+            if (!(p instanceof View)) return false;
+            View pv = (View) p;
+            r.offset(-pv.getScrollX(), -pv.getScrollY());
+            cur = pv;
+        }
+        return true;
+    }
+
+    /**
+     * Positions OriginOS 7 widgets natively by writing {@code blurContainer.LayoutParams.topMargin}
+     * (leaving {@code WidgetContainer.translationY == 0} and {@code blurContainer.translationY/scaleY}
+     * untouched for {@code WidgetStateAnimator}).
+     */
+    private static void alignNativeBlurWidget(View widget, View blur, float baseOffset, float targetTop,
+            boolean fullscreen) {
+        // Ensure no legacy translationY offset lingers on WidgetContainer itself.
+        if (BIG_CLOCK_WIDGET_SHIFT.containsKey(widget)) releaseLegacyFullscreenWidget(widget);
+        if (DIGITAL_WIDGET_SHIFT.containsKey(widget)) releaseLegacyDigitalWidget(widget);
+        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) blur.getLayoutParams();
+        NativeBlurState state = NATIVE_BLUR_STATE.get(widget);
+        if (state == null) {
+            state = new NativeBlurState();
+            state.stockTopMargin = lp.topMargin;
+            state.appliedTopMargin = lp.topMargin;
+            NATIVE_BLUR_STATE.put(widget, state);
+        } else if (!state.active) {
+            state.stockTopMargin = lp.topMargin;
+        }
+        int wantTopMargin = Math.round(targetTop - baseOffset);
+        wantTopMargin = fullscreen ? Math.max(0, wantTopMargin) : Math.max(state.stockTopMargin, wantTopMargin);
+        // During AOD -> Keyguard wake, AdaptiveClock digits ramp HEGT from 1 -> target; never pull the
+        // widget up on frame 0 only to push it right back down as HEGT expands.
+        if (!fullscreen && AdaptiveClock.inWakeTransition && state.active && wantTopMargin < state.appliedTopMargin) {
+            wantTopMargin = state.appliedTopMargin;
+        }
+        if (Math.abs(lp.topMargin - wantTopMargin) > 1) {
+            lp.topMargin = wantTopMargin;
+            blur.setLayoutParams(lp);
+        }
+        syncNativeAuxiliaryMargins(widget, lp.topMargin);
+        state.active = true;
+        state.fullscreen = fullscreen;
+        state.appliedTopMargin = lp.topMargin;
+    }
+
+    private static void releaseNativeBlurWidget(View widget, boolean fullscreenOnly) {
+        if (widget == null) return;
+        NativeBlurState state = NATIVE_BLUR_STATE.get(widget);
+        if (state == null || !state.active) return;
+        if (fullscreenOnly && !state.fullscreen) return;
+        View blur = findNativeBlurContainer(widget);
+        if (blur != null) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) blur.getLayoutParams();
+            if (lp.topMargin != state.stockTopMargin) {
+                lp.topMargin = state.stockTopMargin;
+                blur.setLayoutParams(lp);
+            }
+            syncNativeAuxiliaryMargins(widget, state.stockTopMargin);
+        }
+        state.active = false;
+        state.appliedTopMargin = state.stockTopMargin;
+    }
+
     private static void alignFullscreenWidget(View widget, View host, float stockTop, float targetTop) {
         float shift = (targetTop - stockTop) / Math.max(0.05f, ancestorScaleY(widget, host));
         float[] state = BIG_CLOCK_WIDGET_SHIFT.get(widget);
@@ -1779,15 +2197,21 @@ final class ClockLayout {
         if (Math.abs(current - base - shift) > 0.5f) widget.setTranslationY(base + shift);
     }
 
-    private static void releaseFullscreenWidget(View widget) {
+    private static void releaseLegacyFullscreenWidget(View widget) {
         float[] state = BIG_CLOCK_WIDGET_SHIFT.remove(widget);
         if (widget != null && state != null && Math.abs(widget.getTranslationY() - state[0] - state[1]) < 0.5f) {
             widget.setTranslationY(state[0]);
         }
     }
 
+    private static void releaseFullscreenWidget(View widget) {
+        releaseLegacyFullscreenWidget(widget);
+        releaseNativeBlurWidget(widget, true);
+    }
+
     private static void releaseFullscreenWidgets() {
-        for (View widget : new ArrayList<>(BIG_CLOCK_WIDGET_SHIFT.keySet())) releaseFullscreenWidget(widget);
+        for (View widget : new ArrayList<>(BIG_CLOCK_WIDGET_SHIFT.keySet())) releaseLegacyFullscreenWidget(widget);
+        for (View widget : new ArrayList<>(NATIVE_BLUR_STATE.keySet())) releaseNativeBlurWidget(widget, true);
     }
 
     private static void alignDigitalWidget(View widget, View host, float stockTop, float targetTop) {
@@ -1799,13 +2223,24 @@ final class ClockLayout {
         if (Math.abs(current - base - shift) > 0.5f) widget.setTranslationY(base + shift);
     }
 
-    private static void releaseDigitalWidget(View widget) {
+    private static void releaseLegacyDigitalWidget(View widget) {
         float[] state = DIGITAL_WIDGET_SHIFT.remove(widget);
         if (widget != null && state != null && Math.abs(widget.getTranslationY() - state[0] - state[1]) < 0.5f) {
             widget.setTranslationY(state[0]);
         }
     }
 
+    private static void releaseDigitalWidget(View widget) {
+        releaseLegacyDigitalWidget(widget);
+        releaseNativeBlurWidget(widget, false);
+    }
+
+    /**
+     * Keeps the widget's visual top pinned to its lock-screen {@code targetTop} ({@code state[2]}) across
+     * sleep, AOD, and {@code aod_to_keyguard} wake animations while OriginOS animates the inner
+     * {@code blurContainer} translation/scale. Holding through wake prevents the widget from sliding
+     * down with {@code blurContainer} and then snapping back up when the wake transition ends.
+     */
     private static void holdDigitalWidgetPositions(View root) {
         if (root == null || DIGITAL_WIDGET_SHIFT.isEmpty()) return;
         RectF bounds = new RectF();
@@ -1831,8 +2266,7 @@ final class ClockLayout {
         if (clockView == null || decorRoot == null) return Float.POSITIVE_INFINITY;
         View host = keyguardHost(clockView, decorRoot);
         if (host == null || host.getHeight() <= 0) return Float.POSITIVE_INFINITY;
-        List<View> widgets = new ArrayList<>();
-        findFullscreenWidgets(host, widgets);
+        List<View> widgets = cachedHostWidgets(host);
         if (widgets.isEmpty()) return Float.POSITIVE_INFINITY;
         int[] hostLoc = new int[2];
         host.getLocationOnScreen(hostLoc);
@@ -1845,7 +2279,12 @@ final class ClockLayout {
         for (View w : widgets) {
             if (!w.isAttachedToWindow() || w.getVisibility() != View.VISIBLE) continue;
             bounds.setEmpty();
-            collectWidgetBounds(w, host, bounds, scratch);
+            View nativeBlur = findNativeBlurContainer(w);
+            if (nativeBlur != null) {
+                collectNativeBlurCardMetrics(w, nativeBlur, host, bounds, false, null);
+            } else {
+                collectWidgetBounds(w, host, bounds, scratch);
+            }
             if (bounds.isEmpty()) continue;
             float wLeft = hostLoc[0] + bounds.left;
             float wRight = hostLoc[0] + bounds.right;
@@ -1856,6 +2295,29 @@ final class ClockLayout {
             ceiling = Math.min(ceiling, lowestPossibleWidgetTop - gap);
         }
         return ceiling;
+    }
+
+    private static List<View> cachedHostWidgets(View host) {
+        List<WeakReference<View>> refs = HOST_WIDGETS_CACHE.get(host);
+        List<View> out = new ArrayList<>();
+        if (refs != null) {
+            boolean allValid = true;
+            for (WeakReference<View> r : refs) {
+                View w = r.get();
+                if (w != null && w.isAttachedToWindow() && w.getRootView() == host.getRootView()) {
+                    out.add(w);
+                } else {
+                    allValid = false;
+                }
+            }
+            if (allValid) return out;
+            out.clear();
+        }
+        findFullscreenWidgets(host, out);
+        List<WeakReference<View>> nextRefs = new ArrayList<>(out.size());
+        for (View w : out) nextRefs.add(new WeakReference<>(w));
+        HOST_WIDGETS_CACHE.put(host, nextRefs);
+        return out;
     }
 
     private static void holdFullscreenWidgetPositions(View root) {
@@ -1875,8 +2337,18 @@ final class ClockLayout {
 
     private static float maxWidgetBottomInHost(View host, float gap) {
         float hostH = host.getHeight();
-        View tools = findNamedDescendant(host, "tools_view", 0);
-        if (tools == null) tools = findNamedDescendant(host, "quick_tools_view", 0);
+        WeakReference<View> cachedRef = TOOLS_VIEW_CACHE.get(host);
+        View tools;
+        if (cachedRef == NO_VIEW_REF) {
+            tools = null;
+        } else {
+            tools = cachedRef != null ? cachedRef.get() : null;
+            if (tools == null || !tools.isAttachedToWindow() || tools.getRootView() != host.getRootView()) {
+                tools = findNamedDescendant(host, "tools_view", 0);
+                if (tools == null) tools = findNamedDescendant(host, "quick_tools_view", 0);
+                TOOLS_VIEW_CACHE.put(host, tools != null ? new WeakReference<>(tools) : NO_VIEW_REF);
+            }
+        }
         if (tools != null && tools.isShown() && tools.getHeight() > 0) {
             RectF r = new RectF(0f, 0f, tools.getWidth(), tools.getHeight());
             if (mapToRoot(host, tools, r, false) && r.top > hostH * 0.65f && r.top < hostH) {
@@ -1934,8 +2406,13 @@ final class ClockLayout {
     private static void releaseAllPushed() {
         for (Map.Entry<View, int[]> e : new ArrayList<>(PUSHED.entrySet())) unpush(e.getKey(), e.getValue());
         PUSHED.clear();
-        for (View widget : new ArrayList<>(DIGITAL_WIDGET_SHIFT.keySet())) releaseDigitalWidget(widget);
+        for (View widget : new ArrayList<>(DIGITAL_WIDGET_SHIFT.keySet())) releaseLegacyDigitalWidget(widget);
         DIGITAL_WIDGET_SHIFT.clear();
+        for (Map.Entry<View, NativeBlurState> e : new ArrayList<>(NATIVE_BLUR_STATE.entrySet())) {
+            if (e.getValue() != null && !e.getValue().fullscreen) {
+                releaseNativeBlurWidget(e.getKey(), false);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ HyperOS Big Clock full-screen framing
@@ -1950,7 +2427,7 @@ final class ClockLayout {
      *       position and visual scale while OriginOS animates its clock containers.</li>
      * </ul>
      */
-    private static void applyBigClockFullscreen(Frame frame, boolean isAod) {
+    private static void applyBigClockFullscreen(Frame frame, boolean isAod, boolean freezeLegacyWidgets) {
         View root = frame.root.get();
         if (root == null || !root.isAttachedToWindow()) return;
         TextView anchor = null;
@@ -1969,9 +2446,14 @@ final class ClockLayout {
         if (hostW <= 0 || hostH <= 0) return;
 
         boolean aodAnim = HyperBigClock.enabled && HyperBigClock.isAodAnimating();
-        // Hide duplicate date and lock-screen indicators outside the editor preview (skip tree walks during 120Hz AOD glide).
+        // Hide duplicate date and lock-screen indicators outside the editor preview (skip tree walks on steady frames).
         if (!aodAnim && "KeyguardOsView".equals(host.getClass().getSimpleName())) {
-            hideBigClockClutter(host, 0);
+            if (frame.clutterDirty) {
+                frame.clutterDirty = false;
+                hideBigClockClutter(host, 0);
+            } else {
+                enforceBigClockClutterHidden();
+            }
         }
         if (!aodAnim && !isAod && (frame.widgetsDirty || frame.widgets.isEmpty()) && !host.isLayoutRequested()) {
             List<View> widgets = new ArrayList<>();
@@ -1991,7 +2473,7 @@ final class ClockLayout {
             if (bigSpan == null && compactSpan == null) continue;
             if (!aodAnim) {
                 unclipAncestors(c, host);
-                expandTimeViewMargins(c, host);
+                expandTimeViewMargins(c, host, isAod);
             } else {
                 View timeView = findNamedAncestor(c, "time_view");
                 if (timeView != null) {
@@ -2004,8 +2486,8 @@ final class ClockLayout {
             if (c.isLayoutRequested()) continue;
             positionBigClockView(c, host, bigSpan, box, 0.05f);
         }
-        // OriginOS fades the same widgets out during screen-off. Keep their offset through that fade.
-        if (!isAod && !aodAnim) updateWidgetPush(frame, false, true, WIDGET_GAP_DP);
+        // Native OS 7 blurContainer.topMargin is updated when awake; legacy OS 6 containers stay frozen during wake.
+        if (!isAod && !aodAnim) updateWidgetPush(frame, false, true, WIDGET_GAP_DP, freezeLegacyWidgets);
     }
 
     /**
@@ -2029,6 +2511,7 @@ final class ClockLayout {
                 if (Math.abs(timeView.getScaleY() - 1f) > 0.001f) timeView.setScaleY(1f);
             }
             positionBigClockView(c, host, bigSpan, AOD_ANIM_BOX, 0.05f);
+            holdFullscreenWidgetPositions(c.getRootView());
         }
     }
 
@@ -2113,11 +2596,11 @@ final class ClockLayout {
     }
 
     private static void findFullscreenWidgets(View view, List<View> widgets) {
-        if (view.getVisibility() != View.VISIBLE || isAodView(view)) return;
+        if (view.getVisibility() != View.VISIBLE || isAodView(view) || isNotificationSubtree(view)) return;
         String id = entryName(view);
         if ("tools_view".equals(id) || "quick_tools_view".equals(id) || "time_container_deep".equals(id)) return;
         if (isFullscreenWidget(view, id)) {
-            widgets.add(view);
+            if (!isInsideDateContainer(view)) widgets.add(view);
             return;
         }
         if (view instanceof ViewGroup) {
@@ -2128,9 +2611,22 @@ final class ClockLayout {
         }
     }
 
+    private static boolean isInfoWidget(View view, String id) {
+        return "InfoWidgetContainer".equals(view.getClass().getSimpleName()) || "info".equals(id);
+    }
+
+    private static boolean isAboveClockInfoWidget(View w, RectF tmp, View host, RectF cellBounds, float minTop) {
+        if (isInsideDateContainer(w)) return true;
+        if (!isInfoWidget(w, entryName(w))) return false;
+        tmp.setEmpty();
+        collectWidgetBounds(w, host, tmp, cellBounds);
+        return !tmp.isEmpty() && tmp.top < minTop;
+    }
+
     private static boolean isFullscreenWidget(View view, String id) {
         String simple = view.getClass().getSimpleName();
         return "keyguard_widget_container".equals(id) || "WidgetContainer".equals(simple)
+                || "WidgetPreviewContainer".equals(simple)
                 || "InfoWidgetContainer".equals(simple)
                 || view instanceof AppWidgetHostView;
     }
@@ -2149,7 +2645,7 @@ final class ClockLayout {
         if (view.getVisibility() != View.VISIBLE || view.getWidth() <= 0 || view.getHeight() <= 0) return;
         if (view instanceof AppWidgetHostView) {
             // Vivo's templates add a transparent inset around the actual card in each widget cell.
-            View card = findNamedDescendant(view, "template_normal_view", 0);
+            View card = cachedWidgetCard(view);
             if (card != null && card.isShown() && card.getWidth() > 0 && card.getHeight() > 0) {
                 scratch.set(0f, 0f, card.getWidth(), card.getHeight());
             } else {
@@ -2172,7 +2668,7 @@ final class ClockLayout {
         return Math.max(0.65f, Math.min(1.5f, s));
     }
 
-    private static void expandTimeViewMargins(View c, View host) {
+    private static void expandTimeViewMargins(View c, View host, boolean isAod) {
         int hostW = host.getWidth(), hostH = host.getHeight();
         // Ensure hourView itself wraps its full BigClockSpan height rather than being constrained by a fixed row height.
         ViewGroup.LayoutParams clp = c.getLayoutParams();
@@ -2186,23 +2682,28 @@ final class ClockLayout {
         for (View cur = parent(c); cur != null && cur != host; cur = parent(cur)) {
             String entry = entryName(cur);
             if ("time_view".equals(entry)) {
-                // Keep time_view full-screen [0, 0, hostW, hostH] at zero translation/scale with
-                // forceHasOverlappingRendering(false). Otherwise, when S1StateAnimator animates
-                // timeViewDof alpha (0 < alpha < 1) during rapid power toggles, HWUI creates an
-                // offscreen saveLayer clipped to time_view's bounds (ignoring clipChildren=false)
-                // and slices off the top half of the Big Clock digits.
+                // Keep time_view full-screen [0, 0, hostW, hostH] with forceHasOverlappingRendering(false)
+                // so HWUI never clips Big Clock digits in an offscreen saveLayer when alpha < 1.
+                // Only reset time_view's transform during AOD: while awake, OriginOS 7's S*StateAnimator
+                // reads time_view's translation/scale during continuous notification scrolling, so zeroing
+                // it on every pre-draw fights S*StateAnimator and makes the clock stutter while scrolling.
                 if (BIG_CLOCK_NON_OVERLAPPING.add(cur)) {
                     try { cur.forceHasOverlappingRendering(false); } catch (Throwable ignored) { }
                 }
-                if (!BIG_CLOCK_TIMEVIEW_TRANSFORM.containsKey(cur)) {
-                    BIG_CLOCK_TIMEVIEW_TRANSFORM.put(cur, new float[]{
-                            cur.getTranslationX(), cur.getTranslationY(), cur.getScaleX(), cur.getScaleY()
-                    });
+                if (isAod || HyperBigClock.enabled) {
+                    if (!BIG_CLOCK_TIMEVIEW_TRANSFORM.containsKey(cur)) {
+                        BIG_CLOCK_TIMEVIEW_TRANSFORM.put(cur, new float[]{
+                                cur.getTranslationX(), cur.getTranslationY(), cur.getScaleX(), cur.getScaleY()
+                        });
+                    }
+                    if (Math.abs(cur.getTranslationX()) > 0.5f) cur.setTranslationX(0f);
+                    if (Math.abs(cur.getTranslationY()) > 0.5f) cur.setTranslationY(0f);
+                    if (Math.abs(cur.getScaleX() - 1f) > 0.002f) cur.setScaleX(1f);
+                    if (Math.abs(cur.getScaleY() - 1f) > 0.002f) cur.setScaleY(1f);
+                    if (HyperBigClock.enabled && !isAod && cur.getAlpha() < 0.99f) {
+                        cur.setAlpha(1f);
+                    }
                 }
-                if (Math.abs(cur.getTranslationX()) > 0.5f) cur.setTranslationX(0f);
-                if (Math.abs(cur.getTranslationY()) > 0.5f) cur.setTranslationY(0f);
-                if (Math.abs(cur.getScaleX() - 1f) > 0.002f) cur.setScaleX(1f);
-                if (Math.abs(cur.getScaleY() - 1f) > 0.002f) cur.setScaleY(1f);
 
                 ViewGroup.LayoutParams raw = cur.getLayoutParams();
                 if (!(raw instanceof ViewGroup.MarginLayoutParams)) continue;
@@ -2402,10 +2903,12 @@ final class ClockLayout {
     }
 
     private static void hideBigClockClutter(View v, int depth) {
-        if (v == null || depth > 24 || v.getVisibility() == View.GONE) return;
+        if (v == null || depth > 24 || v.getVisibility() == View.GONE || isNotificationSubtree(v)) return;
         String entry = entryName(v);
-        if (isFullscreenWidget(v, entry)) return;
-        boolean clutter = "tv_date_and_week".equals(entry)
+        boolean infoWidget = isInfoWidget(v, entry);
+        if (!infoWidget && isFullscreenWidget(v, entry)) return;
+        boolean clutter = infoWidget
+                || "tv_date_and_week".equals(entry)
                 || "tv_chinese_date".equals(entry)
                 || "battery_gradient_frame_layout".equals(entry)
                 || "battery_layout_inside".equals(entry)
@@ -2428,11 +2931,22 @@ final class ClockLayout {
         }
     }
 
+    private static void enforceBigClockClutterHidden() {
+        if (BIG_CLOCK_HIDDEN.isEmpty()) return;
+        for (View v : BIG_CLOCK_HIDDEN) {
+            if (v != null && v.getVisibility() == View.VISIBLE) {
+                v.setVisibility(View.INVISIBLE);
+            }
+        }
+    }
+
     private static boolean isLockIconView(View v, String entry) {
         if ("vivo_password_unlock_icon_container".equals(entry)
                 || "vivo_password_unlock_icon".equals(entry)
                 || "vivo_smart_unlock_container".equals(entry)
                 || "vivo_smart_unlock_icon".equals(entry)
+                || "vivo_face_unlock_container".equals(entry)
+                || "vivo_face_unlock_icon".equals(entry)
                 || "lock_icon_view".equals(entry)
                 || "device_entry_icon_view".equals(entry)) {
             return true;
@@ -2440,12 +2954,15 @@ final class ClockLayout {
         String simple = v.getClass().getSimpleName();
         return "PasswordUnlockView".equals(simple)
                 || "VivoSmartUnlockView".equals(simple)
+                || "VivoFaceUnlockView".equals(simple)
+                || "VivoFaceUnlockImageButton".equals(simple)
+                || "UnlockIconBaseView".equals(simple)
                 || "LockIconView".equals(simple)
                 || "DeviceEntryIconView".equals(simple);
     }
 
     private static void hideLockIcons(View v, int depth) {
-        if (v == null || depth > 24) return;
+        if (v == null || depth > 24 || isNotificationSubtree(v)) return;
         String entry = entryName(v);
         if (isLockIconView(v, entry)) {
             LOCK_ICON_VIEWS.add(v);

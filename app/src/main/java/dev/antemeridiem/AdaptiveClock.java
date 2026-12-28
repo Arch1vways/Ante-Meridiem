@@ -100,6 +100,20 @@ final class AdaptiveClock {
             "s11.S11StateViewBinder",
             "s12.S12StateViewBinder",
     };
+    private static final String[] STATE_ANIMATORS = {
+            "s1.S1StateAnimator",
+            "s2.S2StateAnimator",
+            "s3.S3StateAnimator",
+            "s5.S5StateAnimator",
+            "s6.S6StateAnimator",
+            "s7.S7StateAnimator",
+            "s8.S8StateAnimator",
+            "s9.S9StateAnimator",
+            "s10.S10StateAnimator",
+            "s11.S11StateAnimator",
+            "s12.S12StateAnimator",
+    };
+    private static final String TIME_COMPONENT = STYLE_ROOT + "TimeComponent";
 
     private static final int DEFAULT_WEIGHT = 400;
     private static final int MIN_HEGT = 1;
@@ -136,6 +150,11 @@ final class AdaptiveClock {
             Collections.synchronizedMap(new WeakHashMap<Bitmap, ContourData>());
     private static final Map<Bitmap, ContourData> TEMPLATE_CONTOURS =
             Collections.synchronizedMap(new WeakHashMap<Bitmap, ContourData>());
+    private static final Map<View, WeakReference<View>> DOF_VIEW_CACHE = new WeakHashMap<>();
+    private static final Map<View, WeakReference<View>> TPL_VIEW_CACHE = new WeakHashMap<>();
+    private static final WeakReference<View> NO_CACHED_VIEW = new WeakReference<>(null);
+    private static volatile long lastDofMissMs, lastTplMissMs;
+    private static final long VIEW_SCAN_COOLDOWN_MS = 1000L;
     private static final LruCache<String, Typeface> VARIANT_CACHE = new LruCache<>(256);
 
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
@@ -146,6 +165,9 @@ final class AdaptiveClock {
 
     private static volatile boolean active;
     static volatile boolean inAod;
+    static volatile boolean goingToSleep;
+    static volatile boolean inWakeTransition;
+    static volatile long wakeTransitionStartMs;
     static volatile long lastAodEnterMs;
     private static volatile int cachedWallpaperId = Integer.MIN_VALUE;
     private static volatile long lastWallpaperCheckMs;
@@ -315,11 +337,36 @@ final class AdaptiveClock {
         hookAodTransitions(loader);
     }
 
+    /** Freezes widget positions on frame 0 of power-button sleep, before OriginOS animates clock/widgets. */
+    static void onGoingToSleep() {
+        goingToSleep = true;
+        inWakeTransition = false;
+        lastAodEnterMs = SystemClock.uptimeMillis();
+    }
+
+    /** Marks the start of AOD -> Keyguard wake transition so widgets stay frozen until animations settle. */
+    static void onWakeTransitionStarted() {
+        goingToSleep = false;
+        inWakeTransition = true;
+        wakeTransitionStartMs = SystemClock.uptimeMillis();
+    }
+
+    /** True while widget positions should stay frozen (sleep, AOD, or AOD -> Keyguard wake animation). */
+    static boolean isWidgetPushFrozen(View decorRoot) {
+        if (isInAodMode(decorRoot)) return true;
+        if (inWakeTransition) {
+            if (SystemClock.uptimeMillis() - wakeTransitionStartMs < 700L) return true;
+            inWakeTransition = false;
+        }
+        return false;
+    }
+
     private static void hookAodTransitions(ClassLoader loader) {
         try {
             Class<?> repo = Class.forName(AOD_REPO_IMPL, false, loader);
             Class<?> ts = Class.forName(TRANSITION_STATE, false, loader);
             // OriginOS 6: TransitionState.Companion.stateToStr(int)
+            // OriginOS 7 (R8): static TransitionState$Companion.stateToStr(int)
             Object comp = null;
             Method toStr = null;
             try {
@@ -328,28 +375,43 @@ final class AdaptiveClock {
                 comp = compField.get(null);
                 if (comp != null) toStr = comp.getClass().getMethod("stateToStr", int.class);
             } catch (Throwable ignored) { }
+            if (toStr == null) {
+                try {
+                    Class<?> compCls = Class.forName(TRANSITION_STATE + "$Companion", false, loader);
+                    Method staticToStr = compCls.getMethod("stateToStr", int.class);
+                    if (Modifier.isStatic(staticToStr.getModifiers())) toStr = staticToStr;
+                } catch (Throwable ignored) { }
+            }
             transitionCompanion = comp;
             mStateToStr = toStr;
 
-            // OriginOS 7: KeyguardAodRepoImpl.currentTransitionState (TransitionState with isTransitionToAod / isTransitionToKeyguard)
+            // OriginOS 7: KeyguardAodRepoImpl.currentTransitionState
             Field curStateField = null;
-            Method mToAod = null, mToKeyguard = null;
+            Method mToAod = null, mToLauncherAod = null, mToKeyguard = null,
+                    mInKeyguard = null, mInAodToKg = null, mInLauncherBack = null;
             try {
                 curStateField = repo.getDeclaredField("currentTransitionState");
                 curStateField.setAccessible(true);
             } catch (Throwable ignored) { }
             try { mToAod = ts.getMethod("isTransitionToAod"); } catch (Throwable ignored) { }
+            try { mToLauncherAod = ts.getMethod("inTransitionLauncherKeyguardToAod"); } catch (Throwable ignored) { }
             try { mToKeyguard = ts.getMethod("isTransitionToKeyguard"); } catch (Throwable ignored) { }
+            try { mInKeyguard = ts.getMethod("inKeyguard"); } catch (Throwable ignored) { }
+            try { mInAodToKg = ts.getMethod("inAodToKeyguard"); } catch (Throwable ignored) { }
+            try { mInLauncherBack = ts.getMethod("inLauncherKeyguardAodBack"); } catch (Throwable ignored) { }
             final Field fCurState = curStateField;
-            final Method fToAod = mToAod, fToKeyguard = mToKeyguard;
+            final Method fToAod = mToAod, fToLauncherAod = mToLauncherAod, fToKeyguard = mToKeyguard,
+                    fInKeyguard = mInKeyguard, fInAodToKg = mInAodToKg, fInLauncherBack = mInLauncherBack;
 
             io.github.libxposed.api.XposedInterface.Hooker aodHook = chain -> {
                 Object res = chain.proceed();
                 try {
                     Boolean next = null;
+                    boolean nextWakeAnim = false;
                     String label = null;
                     List<Object> args = chain.getArgs();
-                    if (mStateToStr != null && transitionCompanion != null
+                    if (mStateToStr != null
+                            && (transitionCompanion != null || Modifier.isStatic(mStateToStr.getModifiers()))
                             && !args.isEmpty() && args.get(0) instanceof Integer) {
                         Object sObj = mStateToStr.invoke(transitionCompanion, args.get(0));
                         String s = sObj instanceof String ? ((String) sObj).toLowerCase(Locale.ROOT) : "";
@@ -357,27 +419,46 @@ final class AdaptiveClock {
                         if (s.equals("aod") || s.equals("keyguard_to_aod") || s.endsWith("_to_aod")
                                 || (s.contains("launcher") && s.endsWith("_aod"))) {
                             next = Boolean.TRUE;
-                        } else if (s.equals("keyguard") || s.equals("aod_to_keyguard") || s.equals("no_keyguard")
-                                || s.contains("to_keyguard") || s.endsWith("_ready") || s.endsWith("_back")) {
+                        } else if (s.equals("aod_to_keyguard") || s.contains("to_keyguard") || s.endsWith("_back")) {
+                            next = Boolean.FALSE;
+                            nextWakeAnim = true;
+                        } else if (s.equals("keyguard") || s.equals("no_keyguard")
+                                || s.equals("hidden") || s.endsWith("_ready")) {
                             next = Boolean.FALSE;
                         }
                     } else {
                         Object stateObj = (fCurState != null && chain.getThisObject() != null)
                                 ? fCurState.get(chain.getThisObject()) : null;
                         if (stateObj != null) {
-                            if (fToAod != null && Boolean.TRUE.equals(fToAod.invoke(stateObj))) {
+                            if ((fToAod != null && Boolean.TRUE.equals(fToAod.invoke(stateObj)))
+                                    || (fToLauncherAod != null && Boolean.TRUE.equals(fToLauncherAod.invoke(stateObj)))) {
                                 next = Boolean.TRUE;
                                 label = "os7_to_aod";
-                            } else if (fToKeyguard != null && Boolean.TRUE.equals(fToKeyguard.invoke(stateObj))) {
+                            } else if ((fToKeyguard != null && Boolean.TRUE.equals(fToKeyguard.invoke(stateObj)))
+                                    || (fInAodToKg != null && Boolean.TRUE.equals(fInAodToKg.invoke(stateObj)))
+                                    || (fInLauncherBack != null && Boolean.TRUE.equals(fInLauncherBack.invoke(stateObj)))) {
                                 next = Boolean.FALSE;
+                                nextWakeAnim = true;
                                 label = "os7_to_keyguard";
+                            } else if (fInKeyguard != null && Boolean.TRUE.equals(fInKeyguard.invoke(stateObj))) {
+                                next = Boolean.FALSE;
+                                label = "os7_keyguard";
                             }
                         }
                         if (next == null && !args.isEmpty() && args.get(0) instanceof Integer) {
                             int st = (Integer) args.get(0);
                             next = resolveOs7AodState(st);
+                            nextWakeAnim = (st == 4 || st == 7);
                             label = "os7_state_" + st;
                         }
+                    }
+                    boolean prevWake = inWakeTransition;
+                    if (Boolean.FALSE.equals(next)) {
+                        goingToSleep = false;
+                        inWakeTransition = nextWakeAnim;
+                        if (nextWakeAnim) wakeTransitionStartMs = SystemClock.uptimeMillis();
+                    } else if (Boolean.TRUE.equals(next)) {
+                        inWakeTransition = false;
                     }
                     if (next != null && next != inAod) {
                         inAod = next;
@@ -387,12 +468,28 @@ final class AdaptiveClock {
                         ClockLayout.schedule();
                         AnalogClock.invalidateTrackedClocks();
                         nudgeClocksOnMain();
+                    } else if (prevWake && !inWakeTransition) {
+                        ClockLayout.schedule();
                     }
                 } catch (Throwable ignored) { }
                 return res;
             };
             HookEntry.interceptMethods(repo, "updateState", aodHook);
             try { HookEntry.interceptMethods(repo, "updateStateDirect", aodHook); } catch (Throwable ignored) { }
+        } catch (Throwable ignored) { }
+        try {
+            Class<?> tc = Class.forName(TIME_COMPONENT, false, loader);
+            HookEntry.interceptMethods(tc, "onStartedGoingToSleep", chain -> {
+                try { onGoingToSleep(); } catch (Throwable ignored) { }
+                return chain.proceed();
+            });
+            try {
+                HookEntry.interceptMethods(tc, "onStartedWakingUp", chain -> {
+                    if (inAod || goingToSleep) onWakeTransitionStarted();
+                    else goingToSleep = false;
+                    return chain.proceed();
+                });
+            } catch (Throwable ignored) { }
         } catch (Throwable ignored) { }
         hookAodRectTrimmer(loader);
     }
@@ -402,6 +499,27 @@ final class AdaptiveClock {
         if (state == 1 || state == 3 || state == 6) return Boolean.TRUE;
         if (state == 2 || state == 4 || state == 5 || state == 7 || state == 0) return Boolean.FALSE;
         return null;
+    }
+
+    /**
+     * Returns true when HyperOS Big Clock is active on an awake, settled Keyguard so OriginOS 7's
+     * {@code S*StateAnimator} skips notification-avoid / full-shade clock animations (translate, scale,
+     * deform, alpha, ytde) while keeping AOD/sleep/wake, music expand, and widget animations intact.
+     */
+    static boolean shouldSuppressBigClockNotificationAnim(Object animator) {
+        if (!HyperBigClock.enabled) return false;
+        if (inAod || goingToSleep || inWakeTransition || HyperBigClock.isAodAnimating()) return false;
+        if (animator == null) return true;
+        Object musicAnim = readField(animator, "isMusicExpandOrCloseAnim");
+        if (Boolean.TRUE.equals(musicAnim)) return false;
+        Object ts = readField(animator, "transitionState");
+        if (ts != null) {
+            try {
+                Method inKg = ts.getClass().getMethod("inKeyguard");
+                if (Boolean.FALSE.equals(inKg.invoke(ts))) return false;
+            } catch (Throwable ignored) { }
+        }
+        return true;
     }
 
     /**
@@ -458,14 +576,321 @@ final class AdaptiveClock {
                 }
                 return chain.proceed();
             };
-            // OriginOS 6 uses updateOS6TimeRealRect, OriginOS 7 uses updateOS7TimeRealRect
+            // OriginOS 6 uses updateOS6TimeRealRect, OriginOS 7 uses updateOS7TimeRealRect + getAodPositionRect + calculateToRect
             for (String methodName : new String[]{"updateOS6TimeRealRect", "updateOS7TimeRealRect"}) {
                 try {
                     HookEntry.interceptMethods(interactorCls, methodName, rectHook);
                 } catch (Throwable ignored) { }
             }
+            io.github.libxposed.api.XposedInterface.Hooker aodPosHook = chain -> {
+                Object res = chain.proceed();
+                try {
+                    if (res instanceof Rect) {
+                        Rect adjusted = adjustAodPositionRect((Rect) res, chain.getThisObject());
+                        if (adjusted != null) return adjusted;
+                    }
+                } catch (Throwable t) {
+                    HookEntry.log("adjust AOD position rect", t);
+                }
+                return res;
+            };
+            for (String rel : STYLE_COMPONENTS) {
+                try {
+                    Class<?> compCls = Class.forName(STYLE_ROOT + rel, false, loader);
+                    HookEntry.interceptMethods(compCls, "getAodPositionRect", aodPosHook);
+                } catch (Throwable ignored) { }
+            }
+            io.github.libxposed.api.XposedInterface.Hooker toRectHook = chain -> {
+                Object res = chain.proceed();
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (args.size() >= 2 && args.get(1) instanceof Rect) {
+                        adjustAodToRect((Rect) args.get(1), chain.getThisObject());
+                    }
+                } catch (Throwable t) {
+                    HookEntry.log("adjust AOD toRect", t);
+                }
+                return res;
+            };
+            io.github.libxposed.api.XposedInterface.Hooker bigClockNoNotifHook = chain -> {
+                try {
+                    if (shouldSuppressBigClockNotificationAnim(chain.getThisObject())) {
+                        return null;
+                    }
+                } catch (Throwable ignored) { }
+                return chain.proceed();
+            };
+            String[] notifAnimMethods = {
+                    "handleTranslateProgress",
+                    "handleAlphaProgress",
+                    "handleDeformProgress",
+                    "handleFullShadeAnimProgress",
+                    "onFitYtdeByProgress",
+            };
+            for (String rel : STATE_ANIMATORS) {
+                try {
+                    Class<?> animCls = Class.forName(STYLE_ROOT + rel, false, loader);
+                    HookEntry.interceptMethods(animCls, "calculateToRect", toRectHook);
+                    for (String mName : notifAnimMethods) {
+                        try {
+                            HookEntry.interceptMethods(animCls, mName, bigClockNoNotifHook);
+                        } catch (Throwable ignored) { }
+                    }
+                } catch (Throwable ignored) { }
+            }
         } catch (Throwable t) {
             HookEntry.log("hook AOD rect trimmer", t);
+        }
+    }
+
+    /**
+     * Adjusts the screen-space AOD clock rect returned by OriginOS 7's {@code S*TimeComponent.getAodPositionRect()}.
+     * Stock OriginOS 7 measures the hidden stock string with {@code Paint.getTextBounds()} and centers it inside
+     * {@code hourView}, which places the AOD date behind Analog/BigClock/CompactClock spans and misaligns adaptive fonts.
+     */
+    static Rect adjustAodPositionRect(Rect stock, Object component) {
+        if (stock == null || component == null) return null;
+        TextView hourView = resolveHourView(component);
+        if (hourView == null || hourView.getWidth() <= 0 || hourView.getHeight() <= 0) return null;
+        if (!needsOs7AodRectAdjustment(component, hourView)) return null;
+
+        RectF localInk = new RectF();
+        if (!computeAodLocalInkBox(component, hourView, localInk, false)) return null;
+
+        int[] loc = new int[2];
+        hourView.getLocationOnScreen(loc);
+        float sx = viewScreenScaleX(hourView);
+        float sy = viewScreenScaleY(hourView);
+
+        int left = Math.round(loc[0] + localInk.left * sx);
+        int top = Math.round(loc[1] + localInk.top * sy);
+        int right = Math.round(loc[0] + localInk.right * sx);
+        int bottom = Math.round(loc[1] + localInk.bottom * sy);
+        if (right <= left || bottom <= top) return null;
+        stock.set(left, top, right, bottom);
+        return stock;
+    }
+
+    /**
+     * Adjusts {@code toRect} computed by OriginOS 7's {@code S*StateAnimator.calculateToRect(fromRect, toRect)}
+     * so the destination AOD clock rect keeps matching our rendered clock bounds as sleep transitions from 0 to 1.
+     */
+    static boolean adjustAodToRect(Rect toRect, Object animator) {
+        if (toRect == null || animator == null) return false;
+        Object component = readField(animator, "timeComponent");
+        if (component == null) return false;
+        TextView hourView = resolveHourView(component);
+        if (hourView == null || hourView.getWidth() <= 0 || hourView.getHeight() <= 0) return false;
+        if (!needsOs7AodRectAdjustment(component, hourView)) return false;
+
+        RectF localInk = new RectF();
+        if (!computeAodLocalInkBox(component, hourView, localInk, true)) return false;
+
+        HyperBigClockHook.BigClockSpan bigSpan = getBigClockSpan(hourView);
+        if (bigSpan != null) {
+            View host = ClockLayout.keyguardHost(hourView, hourView.getRootView());
+            if (host != null && host.getWidth() > 0 && host.getHeight() > 0) {
+                int[] hostLoc = new int[2];
+                host.getLocationOnScreen(hostLoc);
+                float inkW = localInk.width();
+                float inkH = localInk.height();
+                float aodTop = HyperBigClock.aodCenterTopInHost(host.getHeight(), Math.round(inkH));
+                int left = Math.round(hostLoc[0] + (host.getWidth() - inkW) / 2f);
+                int top = Math.round(hostLoc[1] + aodTop);
+                int right = Math.round(hostLoc[0] + (host.getWidth() + inkW) / 2f);
+                int bottom = Math.round(hostLoc[1] + aodTop + inkH);
+                if (right > left && bottom > top) {
+                    toRect.set(left, top, right, bottom);
+                    return true;
+                }
+            }
+        }
+
+        if (getCompactClockSpan(hourView) != null) {
+            int[] loc = new int[2];
+            hourView.getLocationOnScreen(loc);
+            float sx = viewScreenScaleX(hourView);
+            float sy = viewScreenScaleY(hourView);
+            int left = Math.round(loc[0] + localInk.left * sx);
+            int top = Math.round(loc[1] + localInk.top * sy);
+            int right = Math.round(loc[0] + localInk.right * sx);
+            int bottom = Math.round(loc[1] + localInk.bottom * sy);
+            if (right > left && bottom > top) {
+                toRect.set(left, top, right, bottom);
+                return true;
+            }
+        }
+
+        View timeView = invokeViewGetter(component, "getTimeView");
+        if (timeView == null) {
+            Object tvObj = readField(component, "timeView");
+            if (tvObj instanceof View) timeView = (View) tvObj;
+        }
+        Object targetConfig = readField(animator, "targetConfig");
+        Object timeConfig = targetConfig != null ? readField(targetConfig, "timeConfig") : null;
+        float toScale = readFloatField(timeConfig, "toScaleX", Float.NaN);
+        float toTx = readFloatField(timeConfig, "toTranslationX", Float.NaN);
+        float toTy = readFloatField(timeConfig, "toTranslationY", Float.NaN);
+        if (Float.isNaN(toScale) || toScale <= 0f) {
+            toScale = invokeFloatGetter(component, "getAodScaleFactor", 0.97f);
+            if (toScale <= 0f) toScale = 0.97f;
+        }
+
+        float hourEndX;
+        float hourEndY;
+        if (timeView != null && !Float.isNaN(toTx) && !Float.isNaN(toTy)) {
+            float pivotX = timeView.getPivotX();
+            float pivotY = timeView.getPivotY();
+            float hourLeftInTime = offsetLeftInAncestor(hourView, timeView);
+            float hourTopInTime = offsetTopInAncestor(hourView, timeView);
+            float parentOffX = 0f, parentOffY = 0f;
+            if (timeView.getParent() instanceof View) {
+                int[] pLoc = new int[2];
+                ((View) timeView.getParent()).getLocationOnScreen(pLoc);
+                parentOffX = pLoc[0];
+                parentOffY = pLoc[1];
+            }
+            hourEndX = parentOffX + (hourLeftInTime - pivotX) * toScale + (timeView.getLeft() + toTx + pivotX);
+            hourEndY = parentOffY + (hourTopInTime - pivotY) * toScale + (timeView.getTop() + toTy + pivotY);
+        } else if (!toRect.isEmpty()) {
+            hourEndX = (toRect.left + toRect.right) / 2f - (hourView.getWidth() / 2f) * toScale;
+            hourEndY = (toRect.top + toRect.bottom) / 2f - (hourView.getHeight() / 2f) * toScale;
+        } else {
+            return false;
+        }
+
+        int left = Math.round(hourEndX + localInk.left * toScale);
+        int top = Math.round(hourEndY + localInk.top * toScale);
+        int right = Math.round(hourEndX + localInk.right * toScale);
+        int bottom = Math.round(hourEndY + localInk.bottom * toScale);
+        if (right <= left || bottom <= top) return false;
+        toRect.set(left, top, right, bottom);
+        return true;
+    }
+
+    private static TextView resolveHourView(Object component) {
+        TextView hourView = AnalogClock.primaryView(component, false);
+        if (hourView != null) return hourView;
+        hourView = invokeTextViewGetter(component, "getHourView");
+        if (hourView != null) return hourView;
+        hourView = invokeTextViewGetter(component, "getHourTextView");
+        if (hourView != null) return hourView;
+        return invokeTextViewGetter(component, "getMHourTextView");
+    }
+
+    private static boolean needsOs7AodRectAdjustment(Object component, TextView hourView) {
+        return hasDialSpan(hourView)
+                || getBigClockSpan(hourView) != null
+                || getCompactClockSpan(hourView) != null
+                || ClockLayout.digitalScale != ClockLayout.DEFAULT_DIGITAL_SCALE
+                || isComponentAdaptive(component, hourView)
+                || extraStretchBottomPx(hourView) > 0.5f;
+    }
+
+    private static boolean computeAodLocalInkBox(Object component, TextView hourView, RectF out, boolean forAodEnd) {
+        if (getBigClockSpan(hourView) != null || getCompactClockSpan(hourView) != null) {
+            if (ClockLayout.fullscreenWidgetInkBox(hourView, out) && !out.isEmpty()) return true;
+        }
+        if (!ClockLayout.clockInkBox(hourView, out) || out.isEmpty()) return false;
+        if (forAodEnd && !hasDialSpan(hourView) && getBigClockSpan(hourView) == null
+                && getCompactClockSpan(hourView) == null) {
+            float extra = extraStretchBottomPx(hourView);
+            if (extra > 0f && out.bottom - extra > out.top) {
+                out.bottom -= extra;
+            }
+        }
+        if (!hasDialSpan(hourView) && getBigClockSpan(hourView) == null && getCompactClockSpan(hourView) == null) {
+            TextView minuteView = AnalogClock.minuteView(component, false);
+            if (minuteView == null) minuteView = invokeTextViewGetter(component, "getMinuteView");
+            if (minuteView != null && minuteView != hourView
+                    && minuteView.getVisibility() == View.VISIBLE
+                    && minuteView.getWidth() > 0 && minuteView.getHeight() > 0
+                    && !hasBlankSpan(minuteView)) {
+                RectF minInk = new RectF();
+                if (ClockLayout.clockInkBox(minuteView, minInk) && !minInk.isEmpty()) {
+                    if (forAodEnd) {
+                        float minExtra = extraStretchBottomPx(minuteView);
+                        if (minExtra > 0f && minInk.bottom - minExtra > minInk.top) {
+                            minInk.bottom -= minExtra;
+                        }
+                    }
+                    minInk.offset(minuteView.getLeft() - hourView.getLeft(),
+                            minuteView.getTop() - hourView.getTop());
+                    out.union(minInk);
+                }
+            }
+        }
+        return out.width() > 0f && out.height() > 0f;
+    }
+
+    private static float viewScreenScaleX(View v) {
+        float s = 1f;
+        for (View cur = v; cur != null; ) {
+            float sx = cur.getScaleX();
+            if (sx > 0f) s *= sx;
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return s > 0f ? s : 1f;
+    }
+
+    private static float viewScreenScaleY(View v) {
+        float s = 1f;
+        for (View cur = v; cur != null; ) {
+            float sy = cur.getScaleY();
+            if (sy > 0f) s *= sy;
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return s > 0f ? s : 1f;
+    }
+
+    private static float offsetLeftInAncestor(View child, View ancestor) {
+        float x = 0f;
+        for (View cur = child; cur != null && cur != ancestor; ) {
+            x += cur.getLeft();
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return x;
+    }
+
+    private static float offsetTopInAncestor(View child, View ancestor) {
+        float y = 0f;
+        for (View cur = child; cur != null && cur != ancestor; ) {
+            y += cur.getTop();
+            ViewParent p = cur.getParent();
+            cur = p instanceof View ? (View) p : null;
+        }
+        return y;
+    }
+
+    private static Object readField(Object target, String name) {
+        if (target == null) return null;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static float readFloatField(Object target, String name, float fallback) {
+        Object v = readField(target, name);
+        return v instanceof Number ? ((Number) v).floatValue() : fallback;
+    }
+
+    private static View invokeViewGetter(Object target, String name) {
+        try {
+            Object v = target.getClass().getMethod(name).invoke(target);
+            return v instanceof View ? (View) v : null;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -604,6 +1029,13 @@ final class AdaptiveClock {
         return spans.length > 0 ? spans[0] : null;
     }
 
+    private static CompactClockHook.CompactClockSpan getCompactClockSpan(TextView tv) {
+        CharSequence raw = tv != null ? tv.getText() : null;
+        if (!(raw instanceof Spanned)) return null;
+        CompactClockHook.CompactClockSpan[] spans = ((Spanned) raw).getSpans(0, raw.length(), CompactClockHook.CompactClockSpan.class);
+        return spans.length > 0 ? spans[0] : null;
+    }
+
     private static boolean hasBlankSpan(TextView tv) {
         CharSequence raw = tv != null ? tv.getText() : null;
         return raw instanceof Spanned
@@ -731,7 +1163,7 @@ final class AdaptiveClock {
     }
 
     static boolean isInAodMode(View decorRoot) {
-        if (inAod) return true;
+        if (inAod || goingToSleep) return true;
         if (decorRoot == null) return false;
         try {
             Display d = decorRoot.getDisplay();
@@ -801,7 +1233,7 @@ final class AdaptiveClock {
             Layout layout = clock.getLayout();
             if (layout == null) continue;
 
-            clock.getLocationOnScreen(loc);
+            restLocationOnScreen(clock, decorRoot, loc);
             float clockLeftPx = loc[0];
             float clockTopPx = loc[1];
             float textSizePx = clock.getTextSize();
@@ -892,7 +1324,7 @@ final class AdaptiveClock {
                     if (!hasLowerClockRow) {
                         for (TextView other : liveClocks) {
                             if (other == clock || other.getVisibility() != View.VISIBLE || other.getHeight() <= 0) continue;
-                            other.getLocationOnScreen(otherLoc);
+                            restLocationOnScreen(other, decorRoot, otherLoc);
                             float oLeft = otherLoc[0];
                             float oRight = otherLoc[0] + other.getWidth();
                             if (oRight <= dLeft + 4f || oLeft >= dRight - 4f) continue;
@@ -1147,19 +1579,61 @@ final class AdaptiveClock {
 
     // ------------------------------------------------------------------ Priority 1: OriginOS DOF cutout
 
-    private static ContourData findDofContour(View root, int screenW, int screenH) {
-        return findDofContourRec(root, screenW, screenH, 0);
+    /** Rest-space screen coordinates of {@code v}, ignoring transient ancestor animations (e.g. notification scroll). */
+    private static void restLocationOnScreen(View v, View decorRoot, int[] out) {
+        if (decorRoot != null && v != null) {
+            int x = 0, y = 0;
+            View cur = v;
+            while (cur != null && cur != decorRoot) {
+                x += cur.getLeft();
+                y += cur.getTop();
+                ViewParent p = cur.getParent();
+                if (!(p instanceof View)) break;
+                View pv = (View) p;
+                x -= pv.getScrollX();
+                y -= pv.getScrollY();
+                cur = pv;
+            }
+            if (cur == decorRoot) {
+                decorRoot.getLocationOnScreen(out);
+                out[0] += x;
+                out[1] += y;
+                return;
+            }
+        }
+        v.getLocationOnScreen(out);
     }
 
-    private static ContourData findDofContourRec(View v, int screenW, int screenH, int depth) {
-        if (v == null || depth > 64 || v.getVisibility() != View.VISIBLE) return null;
+    private static ContourData findDofContour(View root, int screenW, int screenH) {
+        WeakReference<View> cachedRef = DOF_VIEW_CACHE.get(root);
+        if (cachedRef == NO_CACHED_VIEW) {
+            long now = SystemClock.uptimeMillis();
+            if (now != 0L && now - lastDofMissMs < VIEW_SCAN_COOLDOWN_MS) return null;
+        } else if (cachedRef != null) {
+            View cached = cachedRef.get();
+            if (cached != null && cached.isAttachedToWindow() && cached.getRootView() == root.getRootView()
+                    && cached.getVisibility() == View.VISIBLE) {
+                ContourData c = readContourFromDofCandidate(cached, screenW, screenH);
+                if (c != null) return c;
+            }
+        }
+        View[] hit = new View[1];
+        ContourData found = findDofContourRec(root, screenW, screenH, 0, hit);
+        if (found != null && hit[0] != null) {
+            DOF_VIEW_CACHE.put(root, new WeakReference<>(hit[0]));
+        } else {
+            DOF_VIEW_CACHE.put(root, NO_CACHED_VIEW);
+            lastDofMissMs = SystemClock.uptimeMillis();
+        }
+        return found;
+    }
+
+    private static ContourData readContourFromDofCandidate(View v, int screenW, int screenH) {
         String cls = v.getClass().getName();
         if (STATIC_DOF_VIEW.equals(cls)) {
-            ContourData c = readStaticDofContour(v, screenW, screenH);
-            if (c != null) return c;
+            return readStaticDofContour(v, screenW, screenH);
         } else if (LIVE_DOF_VIEW.equals(cls)) {
-            ContourData c = readLiveDofContour(v, screenW, screenH);
-            if (c != null) return c;
+            return readLiveDofContour(v, screenW, screenH);
         } else if (v instanceof ImageView && v.getWidth() >= screenW * 0.6f && v.getHeight() >= screenH * 0.6f) {
             Drawable d = ((ImageView) v).getDrawable();
             if (d instanceof BitmapDrawable) {
@@ -1185,10 +1659,21 @@ final class AdaptiveClock {
                 }
             }
         }
+        return null;
+    }
+
+    private static ContourData findDofContourRec(View v, int screenW, int screenH, int depth, View[] hitOut) {
+        if (v == null || depth > 64 || v.getVisibility() != View.VISIBLE) return null;
+        if (depth > 0 && ClockLayout.isNotificationSubtree(v)) return null;
+        ContourData c = readContourFromDofCandidate(v, screenW, screenH);
+        if (c != null) {
+            hitOut[0] = v;
+            return c;
+        }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = g.getChildCount() - 1; i >= 0; i--) {
-                ContourData found = findDofContourRec(g.getChildAt(i), screenW, screenH, depth + 1);
+                ContourData found = findDofContourRec(g.getChildAt(i), screenW, screenH, depth + 1, hitOut);
                 if (found != null) return found;
             }
         }
@@ -1339,8 +1824,27 @@ final class AdaptiveClock {
 
     private static ContourData findTemplateWallpaperContour(
             View root, int screenW, int screenH, List<TextView> liveClocks) {
-        View tpl = findViewByClass(root, TEMPLATE_WALLPAPER_VIEW, 0);
-        if (tpl == null) return null;
+        View tpl = null;
+        WeakReference<View> cachedRef = TPL_VIEW_CACHE.get(root);
+        if (cachedRef == NO_CACHED_VIEW) {
+            long now = SystemClock.uptimeMillis();
+            if (now != 0L && now - lastTplMissMs < VIEW_SCAN_COOLDOWN_MS) return null;
+        } else if (cachedRef != null) {
+            View c = cachedRef.get();
+            if (c != null && c.isAttachedToWindow() && c.getRootView() == root.getRootView()) {
+                tpl = c;
+            }
+        }
+        if (tpl == null) {
+            tpl = findViewByClass(root, TEMPLATE_WALLPAPER_VIEW, 0);
+            if (tpl != null) {
+                TPL_VIEW_CACHE.put(root, new WeakReference<>(tpl));
+            } else {
+                TPL_VIEW_CACHE.put(root, NO_CACHED_VIEW);
+                lastTplMissMs = SystemClock.uptimeMillis();
+                return null;
+            }
+        }
         try {
             if (fTplBitmap == null) {
                 Field f = tpl.getClass().getDeclaredField("backgroundBitmap");
@@ -1413,6 +1917,7 @@ final class AdaptiveClock {
     private static View findViewByClass(View v, String className, int depth) {
         if (v == null || depth > 64) return null;
         if (className.equals(v.getClass().getName())) return v;
+        if (depth > 0 && ClockLayout.isNotificationSubtree(v)) return null;
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = g.getChildCount() - 1; i >= 0; i--) {

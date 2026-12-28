@@ -42,6 +42,8 @@ final class PluginHooks {
     static final String AOD_ENTITY = P + "time.model.TimeColorToAodEntity";
     static final String TYPEFACE_MANAGER = P + "util.PluginTypefaceManager";
     static final String TYPEFACE_CACHE = P + "util.TypefaceCacheUtils";
+    static final String WIDGET_CONTAINER = P + "appwidget.WidgetContainer";
+    static final String WIDGET_PREVIEW_CONTAINER = P + "settings.preview.appwidget.WidgetPreviewContainer";
     static final String[] FONT_ADAPTERS = {
             P + "settings.preview.time.adapter.TimeRecyclerFont2Adapter",
             P + "settings.preview.time.adapter.TimeRecyclerFontAdapter",
@@ -181,6 +183,7 @@ final class PluginHooks {
         hookTypefaceCache(find(cl, TYPEFACE_MANAGER), find(cl, TYPEFACE_CACHE));
         for (String a : FONT_ADAPTERS) hookAdapter(find(cl, a));
         hookAod(find(cl, AOD_ENTITY));
+        hookWidgetContainers(cl);
         BigClock.install(cl);
         AdaptiveClock.install(cl);
         AnalogClock.install(cl);
@@ -570,6 +573,43 @@ final class PluginHooks {
             HookEntry.interceptMethods(entity, "setFont", fix);
         } catch (Throwable t) {
             HookEntry.log("hook AOD", t);
+        }
+    }
+
+    /**
+     * OriginOS 7 positions widgets natively by setting {@code blurContainer.LayoutParams.topMargin = widgetAlign.topAnchor}
+     * inside {@code WidgetContainer.updateUI} (and {@code WidgetPreviewContainer.updateWidgetViewParams} in the editor).
+     * Re-applying our active target immediately post-update avoids any 1-frame flash at stock height while keeping
+     * {@code WidgetStateAnimator} in full control of sleep, wake, and notification animations.
+     */
+    private static void hookWidgetContainers(ClassLoader cl) {
+        Hooker postUpdate = chain -> {
+            Object res = chain.proceed();
+            try {
+                Object self = chain.getThisObject();
+                if (self instanceof View) {
+                    ClockLayout.onNativeWidgetContainerUpdated((View) self);
+                }
+            } catch (Throwable t) {
+                HookEntry.log("widget container update", t);
+            }
+            return res;
+        };
+        Class<?> widgetContainer = find(cl, WIDGET_CONTAINER);
+        if (widgetContainer != null) {
+            try {
+                HookEntry.interceptMethods(widgetContainer, "updateUI", postUpdate);
+            } catch (Throwable t) {
+                HookEntry.log("hook WidgetContainer.updateUI", t);
+            }
+        }
+        Class<?> previewContainer = find(cl, WIDGET_PREVIEW_CONTAINER);
+        if (previewContainer != null) {
+            try {
+                HookEntry.interceptMethods(previewContainer, "updateWidgetViewParams", postUpdate);
+            } catch (Throwable t) {
+                HookEntry.log("hook WidgetPreviewContainer.updateWidgetViewParams", t);
+            }
         }
     }
 
