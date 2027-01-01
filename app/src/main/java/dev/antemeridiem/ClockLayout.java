@@ -145,7 +145,7 @@ final class ClockLayout {
     }
 
     static void component(Object component) {
-        if (component == null) return;
+        if (component == null || isNativeResizableComponent(component)) return;
         if (!onMain()) {
             main().post(() -> component(component));
             return;
@@ -231,7 +231,7 @@ final class ClockLayout {
                         if (v instanceof View) dates.add((View) v);
                     }
                     AdaptiveClock.bindComponentClocks(c, clocks);
-                    layout(clocks, primary, dates, null, frames);
+                    layout(clocks, primary, dates, null, isNativeResizableComponent(c), frames);
                 } catch (Throwable t) {
                     HookEntry.log("date component", t);
                 }
@@ -241,7 +241,7 @@ final class ClockLayout {
                     listen(root);
                     if (!root.isAttachedToWindow()) continue;
                     List<TextView> clocks = AnalogClock.aodTimes(root);
-                    layout(clocks, clocks, Collections.emptyList(), root, frames);
+                    layout(clocks, clocks, Collections.emptyList(), root, false, frames);
                 } catch (Throwable t) {
                     HookEntry.log("date AOD", t);
                 }
@@ -263,7 +263,8 @@ final class ClockLayout {
                 }
                 for (WeakReference<TextView> ref : frame.clocks) {
                     TextView clock = ref.get();
-                    if (clock != null && (scaleActive || (!customLayout && AdaptiveClock.isAdaptiveClockView(clock)))) {
+                    if (clock != null && !frame.nativeResizableClocks.contains(clock)
+                            && (scaleActive || (!customLayout && AdaptiveClock.isAdaptiveClockView(clock)))) {
                         scaledClocks.add(clock);
                     }
                 }
@@ -288,7 +289,7 @@ final class ClockLayout {
     // ------------------------------------------------------------------ discovery
 
     private static void layout(List<TextView> clocks, List<TextView> primary, List<View> knownDates, View aodScope,
-            Map<View, Frame> frames) {
+            boolean nativeResizable, Map<View, Frame> frames) {
         for (View v : clocks) listen(v);
         for (View v : knownDates) listen(v);
         TextView first = firstAttached(primary);
@@ -329,7 +330,7 @@ final class ClockLayout {
             frames.put(root, frame);
         }
         if (aodScope == null) {
-            for (TextView clock : clocks) frame.addClock(clock, primary.contains(clock));
+            for (TextView clock : clocks) frame.addClock(clock, primary.contains(clock), nativeResizable);
             for (View d : dates) frame.addKnownDate(d);
         }
         for (View d : dates) frame.add(d, first);
@@ -454,6 +455,7 @@ final class ClockLayout {
         final List<Binding> dates = new ArrayList<>();
         final List<WeakReference<TextView>> clocks = new ArrayList<>();
         final List<WeakReference<TextView>> primary = new ArrayList<>();
+        final Set<TextView> nativeResizableClocks = identitySet();
         final List<WeakReference<View>> knownDates = new ArrayList<>();
         final List<WeakReference<View>> widgets = new ArrayList<>();
         boolean widgetsDirty = true;
@@ -465,9 +467,10 @@ final class ClockLayout {
             this.root = new WeakReference<>(root);
         }
 
-        void addClock(TextView clock, boolean isPrimary) {
+        void addClock(TextView clock, boolean isPrimary, boolean nativeResizable) {
             if (!containsRef(clocks, clock)) clocks.add(new WeakReference<>(clock));
             if (isPrimary && !containsRef(primary, clock)) primary.add(new WeakReference<>(clock));
+            if (nativeResizable) nativeResizableClocks.add(clock);
         }
 
         void addKnownDate(View date) {
@@ -645,15 +648,20 @@ final class ClockLayout {
             }
         } else {
             releaseBigClock();
-            boolean scaleActive = digitalScale != DEFAULT_DIGITAL_SCALE;
+            boolean anyScaled = false;
             boolean anyEnlarged = false;
             for (WeakReference<TextView> ref : frame.clocks) {
                 TextView clock = ref.get();
                 if (clock == null || !clock.isAttachedToWindow()) continue;
                 try {
+                    if (frame.nativeResizableClocks.contains(clock)) {
+                        restoreClockSize(clock);
+                        continue;
+                    }
                     float eff = effectiveScaleFor(clock);
                     if (Math.abs(eff - 1f) > 0.005f) {
                         scaleClock(clock, eff);
+                        anyScaled = true;
                         if (eff > 1.005f) anyEnlarged = true;
                     } else {
                         restoreClockSize(clock);
@@ -673,7 +681,7 @@ final class ClockLayout {
             } else {
                 try { AdaptiveClock.update(root, frame.clocks); } catch (Throwable t) { HookEntry.log("adaptive clock", t); }
             }
-            if (AOD_ROOTS.contains(root) || (!scaleActive && !AdaptiveClock.isActive())) {
+            if (AOD_ROOTS.contains(root) || (!anyScaled && !AdaptiveClock.isActive())) {
                 releaseFramePushed(frame);
             } else {
                 if (freezeLegacyWidgets) holdDigitalWidgetPositions(root);
@@ -1343,7 +1351,8 @@ final class ClockLayout {
         for (WeakReference<TextView> ref : frame.clocks) {
             TextView tv = ref.get();
             if (tv != null && tv.isAttachedToWindow() && tv.getVisibility() == View.VISIBLE
-                    && tv.getAlpha() > 0.01f && tv.getWidth() > 0) {
+                    && tv.getAlpha() > 0.01f && tv.getWidth() > 0
+                    && !frame.nativeResizableClocks.contains(tv)) {
                 visible.add(tv);
             }
         }
@@ -1604,7 +1613,8 @@ final class ClockLayout {
         TextView firstPrimary = null;
         for (WeakReference<TextView> ref : sources) {
             TextView c = ref.get();
-            if (c != null && c.isAttachedToWindow() && c.getVisibility() == View.VISIBLE && c.getWidth() > 0) {
+            if (c != null && c.isAttachedToWindow() && c.getVisibility() == View.VISIBLE && c.getWidth() > 0
+                    && (fullscreen || analogMode || !frame.nativeResizableClocks.contains(c))) {
                 firstPrimary = c;
                 break;
             }
@@ -1618,6 +1628,7 @@ final class ClockLayout {
         for (WeakReference<TextView> ref : sources) {
             TextView c = ref.get();
             if (c == null || !c.isAttachedToWindow() || c.getVisibility() != View.VISIBLE || c.getWidth() <= 0) continue;
+            if (!fullscreen && !analogMode && frame.nativeResizableClocks.contains(c)) continue;
             if (fullscreen) {
                 if (!fullscreenWidgetInkBox(c, tmp)) continue;
             } else if (analogMode) {
@@ -3245,6 +3256,34 @@ final class ClockLayout {
 
     private static boolean isWidgetName(List<String> w) {
         return w.contains("widget") || w.contains("widgets");
+    }
+
+    /**
+     * OriginOS 7's Custom/Individuation ("Пользовательский") art clock styles ({@code style_type == 1},
+     * {@code S4TimeComponent}..{@code S12TimeComponent}) have native drag-to-resize frames and per-digit
+     * variable-height layout. They must never be rescaled by the Classic digital size slider or have their
+     * minute row shifted by {@link #updateVerticalClockGap(Frame)}.
+     */
+    static boolean isNativeResizableComponent(Object component) {
+        if (component == null) return false;
+        String simple = component.getClass().getSimpleName();
+        if (simple.startsWith("S") && simple.endsWith("TimeComponent") && simple.length() > "STimeComponent".length()) {
+            String num = simple.substring(1, simple.length() - "TimeComponent".length());
+            try {
+                if (Integer.parseInt(num) >= 4) return true;
+            } catch (NumberFormatException ignored) { }
+        }
+        for (String fieldName : new String[]{"styleData", "mStyleData", "timeStyleData"}) {
+            try {
+                Field f = PluginHooks.findField(component.getClass(), fieldName);
+                Object data = f != null ? f.get(component) : null;
+                if (data != null) {
+                    Object type = data.getClass().getMethod("getStyleType").invoke(data);
+                    if (type instanceof Integer && (Integer) type == 1) return true;
+                }
+            } catch (Throwable ignored) { }
+        }
+        return false;
     }
 
     private static boolean isClockName(List<String> w) {

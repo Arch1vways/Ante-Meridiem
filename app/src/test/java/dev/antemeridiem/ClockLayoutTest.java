@@ -690,6 +690,50 @@ public class ClockLayoutTest {
         }
     }
 
+    @Test public void originOsIndividuationClocksIgnoreDigitalScaleAndGapPush() {
+        S9TimeComponent s9 = new S9TimeComponent();
+        FrameLayout box = new FrameLayout(activity);
+        s9.mHourFirstView = text("2", Typeface.SERIF);
+        s9.mHourSecondView = text("0", Typeface.SERIF);
+        s9.mMinuteFirstView = text("5", Typeface.SERIF);
+        s9.mMinuteSecondView = text("5", Typeface.SERIF);
+        float basePx = 120f;
+        for (TextView tv : new TextView[]{s9.mHourFirstView, s9.mHourSecondView, s9.mMinuteFirstView, s9.mMinuteSecondView}) {
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, basePx);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(200, 200);
+            if (tv == s9.mMinuteFirstView || tv == s9.mMinuteSecondView) lp.topMargin = 140;
+            box.addView(tv, lp);
+        }
+        root.addView(box, new LinearLayout.LayoutParams(600, 600));
+        box.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY));
+        box.layout(0, 0, 600, 600);
+        s9.mHourFirstView.layout(0, 0, 200, 200);
+        s9.mHourSecondView.layout(200, 0, 400, 200);
+        s9.mMinuteFirstView.layout(0, 140, 200, 340);
+        s9.mMinuteSecondView.layout(200, 140, 400, 340);
+
+        assertTrue(ClockLayout.isNativeResizableComponent(s9));
+        assertFalse(ClockLayout.isNativeResizableComponent(new Component()));
+
+        ClockLayout.component(s9);
+        ClockLayout.update(false, false, 150, false);
+        drawFrame();
+
+        assertEquals(basePx, s9.mHourFirstView.getTextSize(), 0.5f);
+        assertEquals(basePx, s9.mMinuteFirstView.getTextSize(), 0.5f);
+        assertEquals(140, ((ViewGroup.MarginLayoutParams) s9.mMinuteFirstView.getLayoutParams()).topMargin);
+        assertEquals(140, ((ViewGroup.MarginLayoutParams) s9.mMinuteSecondView.getLayoutParams()).topMargin);
+
+        android.graphics.Rect stockAod = new android.graphics.Rect(100, 200, 900, 1200);
+        org.junit.Assert.assertNull(AdaptiveClock.trimAodTimeRect(new android.graphics.Rect(stockAod), s9));
+        org.junit.Assert.assertNull(AdaptiveClock.adjustAodPositionRect(new android.graphics.Rect(stockAod), s9));
+        FakeOs7Animator s9Anim = new FakeOs7Animator(s9, 0.9f, 0f, 0f);
+        android.graphics.Rect toRect = new android.graphics.Rect(stockAod);
+        assertFalse(AdaptiveClock.adjustAodToRect(toRect, s9Anim));
+        assertEquals(stockAod, toRect);
+    }
+
     private Component addComponent(Typeface clockFont) {
         Component c = new Component();
         c.container = new LinearLayout(activity);
@@ -851,5 +895,9 @@ public class ClockLayoutTest {
     public static final class FakeNotificationAnimator {
         public FakeTransitionState transitionState = new FakeTransitionState();
         public boolean isMusicExpandOrCloseAnim = false;
+    }
+
+    private static final class S9TimeComponent {
+        TextView mHourFirstView, mHourSecondView, mMinuteFirstView, mMinuteSecondView;
     }
 }

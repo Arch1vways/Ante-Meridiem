@@ -214,31 +214,9 @@ final class AnalogClock {
 
     // ------------------------------------------------------------------ installation
 
-    /** S1..S3 time components go through {@link BigClock}'s hooks; other style numbers (OS 6: S4..S9, OS 7: S10..S12) are hooked here. */
+    /** Classic S1..S3 time components go through {@link BigClock}'s hooks; Individuation (S4..S12) styles stay untouched. */
     static void install(ClassLoader loader) {
         hookSetText();
-        for (int n = 4; n <= 12; n++) {
-            Class<?> type;
-            try {
-                type = Class.forName(ROOT + "s" + n + ".S" + n + "TimeComponent", false, loader);
-            } catch (Throwable t) {
-                continue;
-            }
-            Hooker hook = chain -> {
-                Object result = chain.proceed();
-                try {
-                    Object self = chain.getThisObject();
-                    attach(self);
-                    if (enabled()) render(self);
-                } catch (Throwable t) { HookEntry.log("analog component", t); }
-                return result;
-            };
-            for (String method : new String[]{"initView", "initDofView", "updateFont", "updateTime"}) {
-                try {
-                    HookEntry.interceptMethods(type, method, hook);
-                } catch (Throwable t) { HookEntry.log("analog " + type.getName() + "." + method, t); }
-            }
-        }
         refreshAsync();
     }
 
@@ -471,7 +449,7 @@ final class AnalogClock {
 
     /** Remembers the clock views of a time component (single, dual, or 4-digit styles across S1..S12). */
     static void attach(Object component) {
-        if (component == null) return;
+        if (component == null || ClockLayout.isNativeResizableComponent(component)) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main().post(() -> attach(component));
             return;
@@ -572,6 +550,7 @@ final class AnalogClock {
 
     /** Lays the component's clock out as a dial now (new font, new time). */
     static void render(Object component) {
+        if (component == null || ClockLayout.isNativeResizableComponent(component)) return;
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main().post(() -> render(component));
             return;

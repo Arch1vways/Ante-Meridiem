@@ -49,6 +49,7 @@ final class DepthEffectHook {
 
     private static volatile RectF liveClockRect;
     private static volatile int liveModeKey;
+    private static volatile boolean individuationActive;
     private static volatile Rect lastNativeRect;
     private static volatile int lastScreenRange = Integer.MIN_VALUE;
     private static volatile int lastScreenOrientation = Integer.MIN_VALUE;
@@ -87,6 +88,13 @@ final class DepthEffectHook {
                 if (!(result instanceof RectF)) return result;
                 try {
                     List<Object> args = chain.getArgs();
+                    if (args.size() >= 2 && isIndividuationStyleData(args.get(1))) {
+                        individuationActive = true;
+                        return result;
+                    }
+                    if (args.size() >= 2 && isClassicStyleData(args.get(1))) {
+                        individuationActive = false;
+                    }
                     Context ctx = !args.isEmpty() && args.get(0) instanceof Context ? (Context) args.get(0) : null;
                     boolean isOtherScreen = args.size() >= 3 && Boolean.TRUE.equals(args.get(2));
                     RectF resolved = resolveClockDofRectF(ctx, (RectF) result, isOtherScreen);
@@ -230,6 +238,9 @@ final class DepthEffectHook {
      * for Big Clock, Analog Clock, and scaled/adaptive Digital Clock before the first layout pass.
      */
     static RectF resolveClockDofRectF(Context context, RectF stockRect, boolean isOtherScreen) {
+        if (individuationActive) {
+            return stockRect != null ? new RectF(stockRect) : null;
+        }
         Context ctx = context != null ? context : HookEntry.appContext();
         AnalogClock.ensureLoaded(ctx);
 
@@ -308,6 +319,25 @@ final class DepthEffectHook {
         RectF resolved = resolveClockDofRectF(context, stockF, false);
         if (resolved == null || resolved.isEmpty()) return stockRect;
         return toRect(resolved);
+    }
+
+    private static boolean isIndividuationStyleData(Object styleData) {
+        Integer type = readStyleType(styleData);
+        return type != null && type == 1;
+    }
+
+    private static boolean isClassicStyleData(Object styleData) {
+        Integer type = readStyleType(styleData);
+        return type != null && type == 0;
+    }
+
+    private static Integer readStyleType(Object styleData) {
+        if (styleData == null) return null;
+        try {
+            Object v = styleData.getClass().getMethod("getStyleType").invoke(styleData);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+        return null;
     }
 
     private static RectF padAndClamp(RectF rect, int screenW, int screenH) {

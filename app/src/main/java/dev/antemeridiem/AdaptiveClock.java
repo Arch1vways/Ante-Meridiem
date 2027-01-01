@@ -66,14 +66,6 @@ final class AdaptiveClock {
             "s1.S1TimeComponent",
             "s2.S2TimeComponent",
             "s3.S3TimeComponent",
-            "s5.S5TimeComponent",
-            "s6.S6TimeComponent",
-            "s7.S7TimeComponent",
-            "s8.S8TimeComponent",
-            "s9.S9TimeComponent",
-            "s10.S10TimeComponent",
-            "s11.S11TimeComponent",
-            "s12.S12TimeComponent",
     };
     private static final String STATIC_DOF_VIEW =
             "com.vivo.systemuiplugin.keyguard.wallpaper.template.StaticWallpaperDOFView";
@@ -91,27 +83,11 @@ final class AdaptiveClock {
             "s1.S1StateViewBinder",
             "s2.S2StateViewBinder",
             "s3.S3StateViewBinder",
-            "s5.S5StateViewBinder",
-            "s6.S6StateViewBinder",
-            "s7.S7StateViewBinder",
-            "s8.S8StateViewBinder",
-            "s9.S9StateViewBinder",
-            "s10.S10StateViewBinder",
-            "s11.S11StateViewBinder",
-            "s12.S12StateViewBinder",
     };
     private static final String[] STATE_ANIMATORS = {
             "s1.S1StateAnimator",
             "s2.S2StateAnimator",
             "s3.S3StateAnimator",
-            "s5.S5StateAnimator",
-            "s6.S6StateAnimator",
-            "s7.S7StateAnimator",
-            "s8.S8StateAnimator",
-            "s9.S9StateAnimator",
-            "s10.S10StateAnimator",
-            "s11.S11StateAnimator",
-            "s12.S12StateAnimator",
     };
     private static final String TIME_COMPONENT = STYLE_ROOT + "TimeComponent";
 
@@ -649,7 +625,7 @@ final class AdaptiveClock {
      * {@code hourView}, which places the AOD date behind Analog/BigClock/CompactClock spans and misaligns adaptive fonts.
      */
     static Rect adjustAodPositionRect(Rect stock, Object component) {
-        if (stock == null || component == null) return null;
+        if (stock == null || component == null || ClockLayout.isNativeResizableComponent(component)) return null;
         TextView hourView = resolveHourView(component);
         if (hourView == null || hourView.getWidth() <= 0 || hourView.getHeight() <= 0) return null;
         if (!needsOs7AodRectAdjustment(component, hourView)) return null;
@@ -678,7 +654,7 @@ final class AdaptiveClock {
     static boolean adjustAodToRect(Rect toRect, Object animator) {
         if (toRect == null || animator == null) return false;
         Object component = readField(animator, "timeComponent");
-        if (component == null) return false;
+        if (component == null || ClockLayout.isNativeResizableComponent(component)) return false;
         TextView hourView = resolveHourView(component);
         if (hourView == null || hourView.getWidth() <= 0 || hourView.getHeight() <= 0) return false;
         if (!needsOs7AodRectAdjustment(component, hourView)) return false;
@@ -895,7 +871,8 @@ final class AdaptiveClock {
     }
 
     static Rect trimAodTimeRect(Rect rect, Object component) {
-        if (rect == null || component == null || rect.height() <= 0) return null;
+        if (rect == null || component == null || rect.height() <= 0
+                || ClockLayout.isNativeResizableComponent(component)) return null;
         TextView hourView = invokeTextViewGetter(component, "getHourView");
         if (hourView == null) hourView = AnalogClock.primaryView(component, false);
         if (hourView == null || hourView.getHeight() <= 0) return null;

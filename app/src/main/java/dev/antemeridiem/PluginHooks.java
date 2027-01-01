@@ -274,9 +274,9 @@ final class PluginHooks {
     private static void hookAllowList(final Class<?> component) {
         if (component == null) return;
         final List<Field> listFields = new ArrayList<>(2);
-        for (String fieldName : new String[]{"normalFontPathList", "individuationFontPathList"}) {
-            Field f = findField(component, fieldName);
-            if (f != null) listFields.add(f);
+        Field f = findField(component, "normalFontPathList");
+        if (f != null) {
+            listFields.add(f);
         }
         if (!listFields.isEmpty()) {
             try {
@@ -300,15 +300,13 @@ final class PluginHooks {
             }
         }
         // in case the getter is called before the constructor hook took effect
-        for (String getter : new String[]{"getNormalFontPathList", "getIndividuationFontPathList"}) {
-            try {
-                HookEntry.interceptMethods(component, getter, chain -> {
-                    Object r = chain.proceed();
-                    return r instanceof List && !(r instanceof AllowList) ? new AllowList((List<?>) r) : r;
-                });
-            } catch (Throwable t) {
-                HookEntry.log("hook " + getter, t);
-            }
+        try {
+            HookEntry.interceptMethods(component, "getNormalFontPathList", chain -> {
+                Object r = chain.proceed();
+                return r instanceof List && !(r instanceof AllowList) ? new AllowList((List<?>) r) : r;
+            });
+        } catch (Throwable t) {
+            HookEntry.log("hook getNormalFontPathList", t);
         }
         // Keep time_container_deep (hourViewDof) loaded while "Hours/Minutes in front" is active,
         // even on live video depth wallpapers where SystemUIPlugin's reverse-support flow calls unloadDof().
